@@ -11,7 +11,8 @@ import { preflightInvoice } from '../lib/efsPreflight';
 import { loadEfsCatalog } from '../services/efsResources';
 import { safeAuditLogCreate } from '../lib/serverHelpers';
 import { withSourceTag } from '../lib/sourceErpTag';
-import { buildInlineCustomer, missingCustomerDetailsMessage, type CustomerDetails, type InlineCustomer } from '../lib/inlineCustomer';
+import { missingCustomerDetailsMessage, type InlineCustomer } from '../lib/inlineCustomer';
+import { resolveInlineCustomer as resolveInlineCustomerFromErp, type InlineCustomerSource } from '../services/inlineCustomerResolver';
 
 const prisma = new PrismaClient({ datasources: { db: { url: getDatabaseUrl() } } });
 
@@ -62,36 +63,15 @@ async function markSourceInvoicePending(job: QueueJob<QueueablePayload>): Promis
   }
 }
 
-/**
- * CittaEFS's inline customer for an unregistered B2B buyer, from the source
- * ERP's live customer record. `missing` lists details to fill in in the ERP;
- * neither field set means the source has no customer reader (registration
- * hold applies). A failed ERP read throws, so the job retries with backoff.
- */
-async function resolveInlineCustomer(
+/** See services/inlineCustomerResolver. A failed ERP read throws, so the job retries with backoff. */
+function resolveInlineCustomer(
   job: QueueJob<QueueablePayload>,
-  invoice: { sourceErp: string | null; customerTin: string | null; qboInvoiceId: string | null; invoiceType: string },
+  invoice: InlineCustomerSource,
 ): Promise<{ customer?: InlineCustomer; missing?: string[] }> {
-  let details: CustomerDetails;
-  try {
-    if (invoice.sourceErp === 'qbo') {
-      const { fetchQboCustomerDetails, qboEntityForInvoiceType } = await import('../services/qboService');
-      details = await fetchQboCustomerDetails(job.tenantId, job.data.customerCode, invoice.qboInvoiceId, qboEntityForInvoiceType(invoice.invoiceType));
-    } else if (invoice.sourceErp === 'odoo') {
-      const { fetchOdooCustomerDetails } = await import('../services/odooService');
-      details = await fetchOdooCustomerDetails(job.tenantId, job.data.customerCode);
-    } else {
-      return {};
-    }
-  } catch (e: any) {
-    throw new Error(`Could not read customer details from ${invoice.sourceErp === 'qbo' ? 'QuickBooks' : 'Odoo'}: ${e?.message || e}`);
-  }
-  const { customer, missing } = buildInlineCustomer({
-    ...details,
-    name: details.name || job.data.customerName,
-    tin: invoice.customerTin || job.data.customerTin,
-  });
-  return customer ? { customer } : { missing };
+  return resolveInlineCustomerFromErp(
+    { tenantId: job.tenantId, customerCode: job.data.customerCode, customerName: job.data.customerName, customerTin: job.data.customerTin },
+    invoice,
+  );
 }
 
 export interface ProcessingResult {
@@ -119,7 +99,9 @@ export async function processInvoiceJob(
 
   // First attempt of a (re)queued job: show "Pending" on the QuickBooks invoice
   // while the hub sends it. Best-effort and silent without a Status/Info field.
-  if (job.attempts === 1) await markSourceInvoicePending(job);
+  // A correction resubmit already told the ERP "Resubmitted - stamp by HH:MM";
+  // overwriting that seconds later would hide the expected stamp time.
+  if (job.attempts === 1 && !job.data.correction) await markSourceInvoicePending(job);
 
   try {
     // 0. Re-normalize HS/Service code at send time against Item dictionary (Option B auto-map)

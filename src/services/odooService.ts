@@ -11,6 +11,9 @@ import { invoiceQueue } from "../queues/invoiceQueue";
 import { invoiceIngestionSchema } from "../schemas/invoice.schema";
 import { isValidCittaCode, getCittaCodeType, normalizeCittaCode } from "../data/referenceData";
 import { findRememberedCode } from "../lib/codeMemory";
+import { claimWriteback, releaseWriteback } from "../lib/writebackDedupe";
+import { buildQueuePayloadOrRecord } from "../lib/queuePayloadGuard";
+import { isAwaitingCorrection, recheckRejectedInvoice } from "./invoiceCorrection";
 
 const prisma = new PrismaClient({
   datasources: { db: { url: getDatabaseUrl() } },
@@ -567,40 +570,25 @@ async function resolveOdooBillingReferenceIrns(
 // create the same row.
 const inFlightOdooIngests = new Map<string, Promise<any>>();
 
-export function ingestOdooInvoice(
+/**
+ * Validates and transforms a raw Odoo move into the row and line items the hub
+ * stores and sends. Shared by first ingest and the correction recheck. Throws
+ * when the invoice is not sendable; with recordErrors false (recheck) no new
+ * validation-error row is written, so an unchanged problem is not reported again.
+ */
+async function prepareOdooInvoice(
   tenantId: string,
   rawMove: any,
-  opts?: { autoEnqueue?: boolean },
-): Promise<any> {
-  const key = `${tenantId}:${rawMove?.id}`;
-  const running = inFlightOdooIngests.get(key);
-  if (running) return running;
-  const p = ingestOdooInvoiceOnce(tenantId, rawMove, opts).finally(() => inFlightOdooIngests.delete(key));
-  inFlightOdooIngests.set(key, p);
-  return p;
-}
-
-async function ingestOdooInvoiceOnce(
-  tenantId: string,
-  rawMove: any,
-  opts?: { autoEnqueue?: boolean },
-): Promise<any> {
-  const odooId = String(rawMove.id);
-  const clientInvoiceId = String(rawMove.name || `ODOO-${odooId}`).trim();
-
-  const existing = await prisma.invoice.findFirst({ where: { tenantId, clientInvoiceId } });
-  if (existing) {
-    if (!existing.odooInvoiceId) {
-      try { await prisma.invoice.update({ where: { id: existing.id }, data: { odooInvoiceId: odooId } }); } catch {}
-    }
-    console.log(`Invoice ${clientInvoiceId} (odooId ${odooId}) already exists for tenant ${tenantId}. Skipping.`);
-    return existing;
-  }
+  opts: { clientInvoiceId: string; recordErrors: boolean },
+) {
+  const { clientInvoiceId } = opts;
+  const recordError = (args: { data: any }) =>
+    opts.recordErrors ? prisma.validationError.create(args) : Promise.resolve(null);
 
   const validation = odooAdapter.validate(rawMove);
   if (!validation.valid) {
     const errorMsg = validation.errors.join(" | ");
-    await prisma.validationError.create({
+    await recordError({
       data: {
         tenantId,
         clientInvoiceNumber: clientInvoiceId,
@@ -654,7 +642,7 @@ async function ingestOdooInvoiceOnce(
   });
 
   if (!processedLineItems.length) {
-    await prisma.validationError.create({
+    await recordError({
       data: {
         tenantId,
         clientInvoiceNumber: clientInvoiceId,
@@ -671,7 +659,7 @@ async function ingestOdooInvoiceOnce(
 
   for (const li of processedLineItems) {
     if (!isValidCittaCode(li.hsOrServiceCode)) {
-      await prisma.validationError.create({
+      await recordError({
         data: {
           tenantId,
           clientInvoiceNumber: clientInvoiceId,
@@ -691,7 +679,32 @@ async function ingestOdooInvoiceOnce(
   const totalVat = processedLineItems.reduce((acc, item) => acc + item.vatAmount, 0);
   const grandTotal = subtotal + totalVat;
 
-  await upsertOdooMasterData(tenantId, transformed.customerCode!, transformed.customerName, transformed.customerTin, processedLineItems);
+  // Returned rather than run: a recheck that finds nothing changed writes nothing.
+  const syncMasterData = () => upsertOdooMasterData(tenantId, transformed.customerCode!, transformed.customerName, transformed.customerTin, processedLineItems);
+
+  return { transformed, billingReferenceIrns, processedLineItems, subtotal, totalVat, grandTotal, syncMasterData };
+}
+
+export function ingestOdooInvoice(
+  tenantId: string,
+  rawMove: any,
+  opts?: { autoEnqueue?: boolean },
+): Promise<any> {
+  const key = `${tenantId}:${rawMove?.id}`;
+  const running = inFlightOdooIngests.get(key);
+  if (running) return running;
+  const p = ingestOdooInvoiceOnce(tenantId, rawMove, opts).finally(() => inFlightOdooIngests.delete(key));
+  inFlightOdooIngests.set(key, p);
+  return p;
+}
+
+async function ingestOdooInvoiceOnce(
+  tenantId: string,
+  rawMove: any,
+  opts?: { autoEnqueue?: boolean },
+): Promise<any> {
+  const odooId = String(rawMove.id);
+  const clientInvoiceId = String(rawMove.name || `ODOO-${odooId}`).trim();
 
   let shouldAutoEnqueue = opts?.autoEnqueue;
   let tenantErpId: string | undefined;
@@ -707,6 +720,76 @@ async function ingestOdooInvoiceOnce(
   } catch {
     if (shouldAutoEnqueue === undefined) shouldAutoEnqueue = false;
   }
+
+  const existing = await prisma.invoice.findFirst({ where: { tenantId, clientInvoiceId } });
+  if (existing) {
+    if (!existing.odooInvoiceId) {
+      try { await prisma.invoice.update({ where: { id: existing.id }, data: { odooInvoiceId: odooId } }); } catch {}
+    }
+    // Rejected / failed earlier: resubmit only if something has actually been
+    // corrected since. The poll and webhook see every edit, including the
+    // hub's own chatter notes, which must change nothing and notify no one.
+    if (isAwaitingCorrection(existing)) {
+      await recheckRejectedInvoice(existing.id, {
+        autoEnqueue: Boolean(shouldAutoEnqueue),
+        tenantErpId,
+        prepare: async () => {
+          const p = await prepareOdooInvoice(tenantId, rawMove, { clientInvoiceId, recordErrors: false });
+          return {
+            row: {
+              invoiceType: p.transformed.invoiceType || "STANDARD",
+              invoiceKind: p.transformed.invoiceKind || "B2C",
+              documentNumber: p.transformed.documentNumber || null,
+              billingReferenceIrns: p.billingReferenceIrns?.length ? p.billingReferenceIrns.join(",") : null,
+              issueDate: new Date(p.transformed.issueDate),
+              customerCode: p.transformed.customerCode!,
+              customerName: p.transformed.customerName,
+              customerTin: p.transformed.customerTin || null,
+              currency: p.transformed.currency || "NGN",
+              subtotal: p.subtotal,
+              taxAmount: p.totalVat,
+              totalAmount: p.grandTotal,
+            },
+            lineItems: p.processedLineItems,
+            syncMasterData: p.syncMasterData,
+          };
+        },
+      });
+      return (await prisma.invoice.findUnique({ where: { id: existing.id } })) ?? existing;
+    }
+    console.log(`Invoice ${clientInvoiceId} (odooId ${odooId}) already exists for tenant ${tenantId}. Skipping.`);
+    return existing;
+  }
+
+  const { transformed, billingReferenceIrns, processedLineItems, subtotal, totalVat, grandTotal, syncMasterData } =
+    await prepareOdooInvoice(tenantId, rawMove, { clientInvoiceId, recordErrors: true });
+  await syncMasterData();
+
+  // Build what will be sent BEFORE saving: a saved row whose payload cannot be
+  // built would never be sent, and every later sync would skip it as existing.
+  const validatedPayload = await buildQueuePayloadOrRecord(tenantId, clientInvoiceId, "odoo", rawMove, () => invoiceIngestionSchema.parse({
+    tenantId,
+    clientInvoiceNumber: clientInvoiceId,
+    documentNumber: transformed.documentNumber,
+    invoiceType: (transformed.invoiceType || "STANDARD") as any,
+    invoiceKind: (transformed.invoiceKind || "B2C") as any,
+    issueDate: transformed.issueDate,
+    customerCode: transformed.customerCode,
+    customerName: transformed.customerName,
+    customerTin: transformed.customerTin || undefined,
+    originalIrn: billingReferenceIrns?.[0],
+    billingReferenceIrns,
+    lineItems: processedLineItems.map((li) => ({
+      itemCode: li.itemCode,
+      description: li.description,
+      quantity: li.quantity,
+      unitPrice: li.unitPrice,
+      discountAmount: 0,
+      hsOrServiceCode: li.hsOrServiceCode,
+      codeType: (getCittaCodeType(li.hsOrServiceCode) || "SERVICE_CODE") as any,
+      vatRate: li.vatRate,
+    })),
+  }));
 
   const dbInvoice = await prisma.invoice.create({
     data: {
@@ -737,29 +820,6 @@ async function ingestOdooInvoiceOnce(
   });
 
   if (shouldAutoEnqueue) {
-    const validatedPayload = invoiceIngestionSchema.parse({
-      tenantId,
-      clientInvoiceNumber: clientInvoiceId,
-      documentNumber: transformed.documentNumber,
-      invoiceType: (transformed.invoiceType || "STANDARD") as any,
-      invoiceKind: (transformed.invoiceKind || "B2C") as any,
-      issueDate: transformed.issueDate,
-      customerCode: transformed.customerCode,
-      customerName: transformed.customerName,
-      customerTin: transformed.customerTin || undefined,
-      originalIrn: billingReferenceIrns?.[0],
-      billingReferenceIrns,
-      lineItems: processedLineItems.map((li) => ({
-        itemCode: li.itemCode,
-        description: li.description,
-        quantity: li.quantity,
-        unitPrice: li.unitPrice,
-        discountAmount: 0,
-        hsOrServiceCode: li.hsOrServiceCode,
-        codeType: (getCittaCodeType(li.hsOrServiceCode) || "SERVICE_CODE") as any,
-        vatRate: li.vatRate,
-      })),
-    });
     await invoiceQueue.add("signInvoice", { ...validatedPayload, dbInvoiceId: dbInvoice.id, tenantErpId }, { idempotencyKey: `${tenantId}:${clientInvoiceId}` });
     console.log(`Successfully ingested and enqueued Odoo Invoice ${clientInvoiceId} (odooId ${odooId}) for tenant ${tenantId} — auto-enqueue ON`);
   } else {
@@ -871,9 +931,12 @@ export async function writebackProblemToOdoo(
   const creds = await getValidOdooCredentials(tenantId);
   const body = problem;
   const where = { tenantId, OR: [{ odooInvoiceId }, { clientInvoiceId: odooInvoiceId }] };
+  const deliveryKey = `${odooInvoiceId}:${problem}`;
+  if (!(await claimWriteback(tenantId, odooInvoiceId, "ODOO_PROBLEM", deliveryKey))) return;
   try {
     await postOdooInvoiceMessage(creds, Number(odooInvoiceId), body);
   } catch (e) {
+    await releaseWriteback(tenantId, odooInvoiceId, "ODOO_PROBLEM", deliveryKey);
     await prisma.invoice
       .updateMany({ where, data: { ledgerWritebackStatus: "FAILED" } })
       .catch(() => {});
@@ -884,6 +947,28 @@ export async function writebackProblemToOdoo(
   await prisma.invoice
     .updateMany({ where, data: { ledgerWritebackStatus: "SYNCED" } })
     .catch(() => {});
+}
+
+/**
+ * Posts a hub status update (e.g. "correction received, resubmitted, stamp
+ * expected by 14:32 WAT") to the Odoo invoice's chatter, once per deliveryKey.
+ * Plain text: Odoo escapes it, so ERP-supplied names cannot inject markup.
+ */
+export async function postOdooStatusNote(
+  tenantId: string,
+  odooInvoiceId: string,
+  text: string,
+  deliveryKey: string,
+): Promise<boolean> {
+  if (!(await claimWriteback(tenantId, odooInvoiceId, "ODOO_STATUS", deliveryKey))) return false;
+  try {
+    const creds = await getValidOdooCredentials(tenantId);
+    await postOdooInvoiceMessage(creds, Number(odooInvoiceId), text);
+    return true;
+  } catch (e) {
+    await releaseWriteback(tenantId, odooInvoiceId, "ODOO_STATUS", deliveryKey);
+    throw e;
+  }
 }
 
 /**
@@ -942,7 +1027,17 @@ export async function writebackToOdoo(
       ? escapeHtml(attachmentIds.length ? "QR code attached below." : "QR code available on the CittaEFS portal.")
       : `QR code: ${link(qrCodeUrl, qrCodeUrl)}`;
   const body = `<p><b>CittaEFS Compliance Stamp</b><br/>IRN: ${escapeHtml(irn)}<br/>${qrHtml}</p>`;
-  const { inboxNotified } = await postOdooInvoiceMessage(creds, Number(invoice.odooInvoiceId), body, attachmentIds);
+  const deliveryKey = `${invoice.odooInvoiceId}:${irn}:${qrCodeUrl}`;
+  if (!(await claimWriteback(tenantId, invoice.odooInvoiceId, "ODOO_IRN", deliveryKey))) {
+    return { success: true, skipped: true };
+  }
+  let inboxNotified: number;
+  try {
+    ({ inboxNotified } = await postOdooInvoiceMessage(creds, Number(invoice.odooInvoiceId), body, attachmentIds));
+  } catch (e) {
+    await releaseWriteback(tenantId, invoice.odooInvoiceId, "ODOO_IRN", deliveryKey);
+    throw e;
+  }
   if (inboxNotified) console.log(`Odoo Inbox: notified ${inboxNotified} user(s) for invoice ${clientInvoiceId}`);
 
   console.log(`Odoo Ledger Writeback completed successfully for invoice ${clientInvoiceId}`);

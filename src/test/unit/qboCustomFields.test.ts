@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { findQboStampFields, qrFieldValue, qboErrorStatus, QBO_STATUS, QBO_CUSTOM_FIELD_MAX } from '../../lib/qboCustomFields';
+import { findQboStampFields, qrFieldValue, qboErrorStatus, QBO_STATUS, QBO_CUSTOM_FIELD_MAX, withHubStatusNote } from '../../lib/qboCustomFields';
 
 const prefs = (labels: Record<string, string>, off: string[] = []) => ({
   SalesFormsPrefs: {
@@ -43,6 +43,15 @@ describe('QBO IRN / QR custom fields', () => {
       .toEqual({ irn: '2', qr: undefined, status: '1' });
     expect(findQboStampFields([], prefs({ '1': 'QR', '2': 'E-invoice status' }))).toMatchObject({ qr: '1', status: '2' });
     expect(findQboStampFields([{ DefinitionId: '1', Name: 'Information desk' }], null).status).toBeUndefined();
+  });
+
+  it('keeps one hub status line in PrivateNote when no Status field exists', () => {
+    const first = withHubStatusNote('Customer note', QBO_STATUS.review);
+    expect(first).toBe('Customer note\nCittaEFS status: Pending - hub review');
+    const second = withHubStatusNote(first, QBO_STATUS.processing);
+    expect(second).toBe('Customer note\nCittaEFS status: Pending - sending to NRS');
+    expect(second).not.toContain('hub review');
+    expect(withHubStatusNote(null, QBO_STATUS.stamped)).toBe('CittaEFS status: Stamped by NRS');
   });
 
   it('labels errors briefly, within the QuickBooks field limit', () => {

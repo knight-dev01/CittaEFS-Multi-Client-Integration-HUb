@@ -3,6 +3,10 @@ import { getDatabaseUrl } from "../config/dbConfig";
 import { QuickBooksAdapter } from "../adapters/connectorAdapters";
 import { invoiceQueue } from "../queues/invoiceQueue";
 import { invoiceIngestionSchema } from "../schemas/invoice.schema";
+import { buildQueuePayloadFromInvoice } from "../lib/invoiceQueuePayload";
+import { claimWriteback, releaseWriteback } from "../lib/writebackDedupe";
+import { buildQueuePayloadOrRecord } from "../lib/queuePayloadGuard";
+import { isAwaitingCorrection, recheckRejectedInvoice } from "./invoiceCorrection";
 import { CITTA_HS_CODES_REFERENCE, CITTA_SERVICE_CODES_REFERENCE, isValidCittaCode, getCittaCodeType, normalizeCittaCode } from "../data/referenceData";
 import {
   buildAuthorizationUrl,
@@ -14,7 +18,7 @@ import {
 import type { OAuthProvider } from "../connectors";
 import { findRememberedCode } from "../lib/codeMemory";
 import { qrLinkFor } from "../lib/qrLink";
-import { findQboStampFields, qrFieldValue, qboErrorStatus, QBO_CUSTOM_FIELD_MAX, QBO_STATUS, type QboStampFieldIds } from "../lib/qboCustomFields";
+import { findQboStampFields, qrFieldValue, qboErrorStatus, QBO_CUSTOM_FIELD_MAX, QBO_STATUS, withHubStatusNote, type QboStampFieldIds } from "../lib/qboCustomFields";
 
 const prisma = new PrismaClient({
   datasources: { db: { url: getDatabaseUrl() } },
@@ -622,53 +626,27 @@ async function resolveQboBillingReferenceIrns(
 }
 
 /**
- * Ingests a raw QBO invoice payload. Performs validation, transforms it,
- * inserts into the DB (as PENDING_NRS_STAMP), and enqueues a signing job.
+ * Validates and transforms a raw QBO invoice into the row and line items the
+ * hub stores and sends. Shared by first ingest and the correction recheck, so
+ * a recheck compares like with like. Throws when the invoice is not sendable;
+ * with recordErrors false (recheck) no new validation-error row is written, so
+ * an unchanged problem is not reported again.
  */
-export async function ingestQboInvoice(
+async function prepareQboInvoice(
   tenantId: string,
   rawInvoice: any,
-  opts?: { autoEnqueue?: boolean },
-): Promise<any> {
-  const qboId = String(rawInvoice.Id);
-  const docNumber = String(rawInvoice.DocNumber || `QBO-${qboId}`).trim();
-  const isCreditMemo = isQboCreditMemo(rawInvoice);
-  // DocNumber is the business key ("CM-" prefixed for credit memos, which QBO
-  // numbers separately) — qboId preserved in qboInvoiceId, DocNumber in documentNumber.
-  const clientInvoiceId = qboClientInvoiceId(rawInvoice);
-
-  // Check if invoice already exists by DocNumber (primary) or by legacy qboId
-  let existing = await prisma.invoice.findFirst({
-    where: { tenantId, clientInvoiceId },
-  });
-  if (!existing) {
-    existing = await prisma.invoice.findFirst({
-      // QBO Ids are per entity, so an Invoice and a CreditMemo may share one.
-      where: isCreditMemo
-        ? { tenantId, qboInvoiceId: qboId, invoiceType: "CREDIT_NOTE" }
-        : { tenantId, qboInvoiceId: qboId, NOT: { invoiceType: "CREDIT_NOTE" } },
-    });
-    if (existing) {
-      // Legacy row still keyed by numeric Id — will be backfilled by migration; update in place
-      console.log(`Legacy QBO invoice ${qboId} found with DocNumber ${existing.clientInvoiceId} — will update qboInvoiceId`);
-    }
-  }
-
-  if (existing) {
-    // If legacy row has no qboInvoiceId, patch it
-    if (!existing.qboInvoiceId) {
-      try { await prisma.invoice.update({ where: { id: existing.id }, data: { qboInvoiceId: qboId, documentNumber: docNumber } }); } catch {}
-    }
-    console.log(`Invoice ${clientInvoiceId} (qboId ${qboId}) already exists for tenant ${tenantId}. Skipping.`);
-    return existing;
-  }
+  opts: { clientInvoiceId: string; docNumber: string; isCreditMemo: boolean; recordErrors: boolean },
+) {
+  const { clientInvoiceId, docNumber, isCreditMemo } = opts;
+  const recordError = (args: { data: any }) =>
+    opts.recordErrors ? prisma.validationError.create(args) : Promise.resolve(null);
 
   // Validate the raw payload
   const validation = qboAdapter.validate(rawInvoice);
   if (!validation.valid) {
     // Save as a pre-flight validation error
     const errorMsg = validation.errors.join(" | ");
-    await prisma.validationError.create({
+    await recordError({
       data: {
         tenantId,
         clientInvoiceNumber: clientInvoiceId,
@@ -737,7 +715,7 @@ export async function ingestQboInvoice(
 
   // Strict pre-queue: empty lines → Validation (handles 1013 No invoice data provided)
   if (!processedLineItems.length) {
-    await prisma.validationError.create({
+    await recordError({
       data: {
         tenantId,
         clientInvoiceNumber: docNumber,
@@ -754,7 +732,7 @@ export async function ingestQboInvoice(
   // Strict HS validation — unified general list same as Validation + Invoice edit (referenceData)
   for (const li of processedLineItems) {
     if (!isValidCittaCode(li.hsOrServiceCode)) {
-      await prisma.validationError.create({
+      await recordError({
         data: {
           tenantId,
           clientInvoiceNumber: docNumber,
@@ -783,8 +761,9 @@ export async function ingestQboInvoice(
   const rawCust = String(rawInvoice.CustomerRef?.value || "").trim();
   const customerCode = rawCust ? (/^CUST/i.test(rawCust) ? rawCust.toUpperCase() : `CUST${rawCust}`) : "CUST-QBO";
 
-  // Keep the Customers/Items master directories in sync with real QBO data
-  await upsertQboMasterData(
+  // Keep the Customers/Items master directories in sync with real QBO data.
+  // Returned rather than run: a recheck that finds nothing changed writes nothing.
+  const syncMasterData = () => upsertQboMasterData(
     tenantId,
     customerCode,
     transformed.customerName,
@@ -792,7 +771,31 @@ export async function ingestQboInvoice(
     processedLineItems,
   );
 
-  // Determine auto-enqueue vs preview inbox (tenantErp.autoEnqueueQbo, default false = preview required for security)
+  // Resolve invoiceType/Kind from QBO payload when present, not hard-coded
+  const resolvedInvoiceType = (rawInvoice.invoiceType as any) || (rawInvoice.TxnType === "CreditMemo" ? "CREDIT_NOTE" : "STANDARD");
+  const resolvedInvoiceKind = (rawInvoice.invoiceKind as any) || (transformed.customerTin ? "B2B" : "B2C");
+
+  return { transformed, billingReferenceIrns, processedLineItems, subtotal, totalVat, grandTotal, customerCode, resolvedInvoiceType, resolvedInvoiceKind, syncMasterData };
+}
+
+/**
+ * Ingests a raw QBO invoice payload. Performs validation, transforms it,
+ * inserts into the DB (as PENDING_NRS_STAMP), and enqueues a signing job.
+ */
+export async function ingestQboInvoice(
+  tenantId: string,
+  rawInvoice: any,
+  opts?: { autoEnqueue?: boolean },
+): Promise<any> {
+  const qboId = String(rawInvoice.Id);
+  const docNumber = String(rawInvoice.DocNumber || `QBO-${qboId}`).trim();
+  const isCreditMemo = isQboCreditMemo(rawInvoice);
+  // DocNumber is the business key ("CM-" prefixed for credit memos, which QBO
+  // numbers separately) — qboId preserved in qboInvoiceId, DocNumber in documentNumber.
+  const clientInvoiceId = qboClientInvoiceId(rawInvoice);
+
+  // Resolve the connection's send policy once. A re-send of an invoice already
+  // in the hub must follow the same decision as a first ingest.
   let shouldAutoEnqueue = opts?.autoEnqueue;
   let tenantErpId: string | undefined;
   try {
@@ -805,11 +808,118 @@ export async function ingestQboInvoice(
   } catch {
     if (shouldAutoEnqueue === undefined) shouldAutoEnqueue = false;
   }
-  // Resolve invoiceType/Kind from QBO payload when present, not hard-coded
-  const resolvedInvoiceType = (rawInvoice.invoiceType as any) || (rawInvoice.TxnType === "CreditMemo" ? "CREDIT_NOTE" : "STANDARD");
-  const resolvedInvoiceKind = (rawInvoice.invoiceKind as any) || (transformed.customerTin ? "B2B" : "B2C");
+
+  // Check if invoice already exists by DocNumber (primary) or by legacy qboId
+  let existing = await prisma.invoice.findFirst({
+    where: { tenantId, clientInvoiceId },
+  });
+  if (!existing) {
+    existing = await prisma.invoice.findFirst({
+      // QBO Ids are per entity, so an Invoice and a CreditMemo may share one.
+      where: isCreditMemo
+        ? { tenantId, qboInvoiceId: qboId, invoiceType: "CREDIT_NOTE" }
+        : { tenantId, qboInvoiceId: qboId, NOT: { invoiceType: "CREDIT_NOTE" } },
+    });
+    if (existing) {
+      // Legacy row still keyed by numeric Id — will be backfilled by migration; update in place
+      console.log(`Legacy QBO invoice ${qboId} found with DocNumber ${existing.clientInvoiceId} — will update qboInvoiceId`);
+    }
+  }
+
+  if (existing) {
+    // If legacy row has no qboInvoiceId, patch it
+    if (!existing.qboInvoiceId) {
+      try { await prisma.invoice.update({ where: { id: existing.id }, data: { qboInvoiceId: qboId, documentNumber: docNumber } }); } catch {}
+    }
+    // Rejected / failed earlier: resubmit only if something has actually been
+    // corrected since. QBO also reports the hub's own note / status writeback
+    // as an Update, and that must change nothing and notify no one.
+    if (isAwaitingCorrection(existing)) {
+      await recheckRejectedInvoice(existing.id, {
+        autoEnqueue: Boolean(shouldAutoEnqueue),
+        tenantErpId,
+        prepare: async () => {
+          const p = await prepareQboInvoice(tenantId, rawInvoice, { clientInvoiceId, docNumber, isCreditMemo, recordErrors: false });
+          return {
+            row: {
+              invoiceType: p.resolvedInvoiceType,
+              invoiceKind: p.resolvedInvoiceKind,
+              documentNumber: docNumber,
+              billingReferenceIrns: p.billingReferenceIrns?.length ? p.billingReferenceIrns.join(",") : null,
+              issueDate: new Date(p.transformed.issueDate),
+              customerCode: p.customerCode,
+              customerName: p.transformed.customerName,
+              customerTin: p.transformed.customerTin || null,
+              currency: "NGN",
+              subtotal: p.subtotal,
+              taxAmount: p.totalVat,
+              totalAmount: p.grandTotal,
+            },
+            lineItems: p.processedLineItems,
+            syncMasterData: p.syncMasterData,
+          };
+        },
+      });
+      return (await prisma.invoice.findUnique({ where: { id: existing.id } })) ?? existing;
+    }
+    // A re-send from QBO used to be a silent no-op: the row existed in the hub
+    // but no job had been submitted (typically because the connection was in
+    // preview mode when it was first seen). Forward an unstamped pending row
+    // when auto-send is on, replacing any stale job rather than stacking one.
+    if (shouldAutoEnqueue && !existing.irn && existing.status === "PENDING_NRS_STAMP") {
+      const full = await prisma.invoice.findUnique({
+        where: { id: existing.id },
+        include: { lineItems: true },
+      });
+      if (full) {
+        const payload = buildQueuePayloadFromInvoice(full);
+        // Stable key: QBO webhooks repeat. The queue also dedupes by
+        // dbInvoiceId, so a second delivery while this job is queued cannot
+        // start another submission to CittaEFS.
+        await invoiceQueue.add(
+          "signInvoice",
+          { ...payload, dbInvoiceId: full.id, tenantErpId: full.tenantErpId || tenantErpId },
+          { idempotencyKey: `${tenantId}:${clientInvoiceId}:resend` },
+        );
+        console.log(`Re-sent QBO Invoice ${clientInvoiceId} (qboId ${qboId}) queued for CittaEFS — was pending with no stamp.`);
+      }
+    } else {
+      console.log(`Invoice ${clientInvoiceId} (qboId ${qboId}) already exists for tenant ${tenantId}. Skipping.`);
+    }
+    return existing;
+  }
+
+  const { transformed, billingReferenceIrns, processedLineItems, subtotal, totalVat, grandTotal, customerCode, resolvedInvoiceType, resolvedInvoiceKind, syncMasterData } =
+    await prepareQboInvoice(tenantId, rawInvoice, { clientInvoiceId, docNumber, isCreditMemo, recordErrors: true });
+  await syncMasterData();
 
   // Insert into local invoices DB in PENDING_NRS_STAMP state
+  // Build what will be sent BEFORE saving: a saved row whose payload cannot be
+  // built would never be sent, and every later sync would skip it as existing.
+  const validatedPayload = await buildQueuePayloadOrRecord(tenantId, clientInvoiceId, "qbo", rawInvoice, () => invoiceIngestionSchema.parse({
+    tenantId,
+    clientInvoiceNumber: clientInvoiceId,
+    documentNumber: docNumber,
+    invoiceType: resolvedInvoiceType as any,
+    invoiceKind: resolvedInvoiceKind as any,
+    issueDate: transformed.issueDate,
+    customerCode,
+    customerName: transformed.customerName,
+    customerTin: transformed.customerTin || undefined,
+    originalIrn: billingReferenceIrns?.[0],
+    billingReferenceIrns,
+    lineItems: processedLineItems.map((li) => ({
+      itemCode: li.itemCode,
+      description: li.description,
+      quantity: li.quantity,
+      unitPrice: li.unitPrice,
+      discountAmount: 0,
+      hsOrServiceCode: li.hsOrServiceCode,
+      codeType: (getCittaCodeType(li.hsOrServiceCode) || "SERVICE_CODE") as any,
+      vatRate: li.vatRate,
+    })),
+  }));
+
   const dbInvoice = await prisma.invoice.create({
     data: {
       tenantId,
@@ -842,29 +952,6 @@ export async function ingestQboInvoice(
 
   // Enqueue only if auto-enqueue enabled; otherwise stays in preview inbox for operator to approve
   if (shouldAutoEnqueue) {
-    const validatedPayload = invoiceIngestionSchema.parse({
-      tenantId,
-      clientInvoiceNumber: clientInvoiceId,
-      documentNumber: docNumber,
-      invoiceType: resolvedInvoiceType as any,
-      invoiceKind: resolvedInvoiceKind as any,
-      issueDate: transformed.issueDate,
-      customerCode,
-      customerName: transformed.customerName,
-      customerTin: transformed.customerTin || undefined,
-      originalIrn: billingReferenceIrns?.[0],
-      billingReferenceIrns,
-      lineItems: processedLineItems.map((li) => ({
-        itemCode: li.itemCode,
-        description: li.description,
-        quantity: li.quantity,
-        unitPrice: li.unitPrice,
-        discountAmount: 0,
-        hsOrServiceCode: li.hsOrServiceCode,
-        codeType: (getCittaCodeType(li.hsOrServiceCode) || "SERVICE_CODE") as any,
-        vatRate: li.vatRate,
-      })),
-    });
     await invoiceQueue.add("signInvoice", { ...validatedPayload, dbInvoiceId: dbInvoice.id, tenantErpId }, { idempotencyKey: `${tenantId}:${clientInvoiceId}` });
     console.log(`Successfully ingested and enqueued QBO Invoice ${clientInvoiceId} (qboId ${qboId}) for tenant ${tenantId} — auto-enqueue ON`);
   } else {
@@ -932,6 +1019,8 @@ export async function setQboInvoiceStatus(
   qboInvoiceId: string,
   entity: QboTxnEntity,
   text: string,
+  /** Fuller wording for companies without a Status field (no 30-char limit). */
+  noteText: string = text,
 ): Promise<boolean> {
   try {
     const accessToken = await getValidQboAccessToken(tenantId);
@@ -942,17 +1031,36 @@ export async function setQboInvoiceStatus(
     const live = await fetchSingleQboInvoice(tenantId, qboInvoiceId, entity);
     const fields = await resolveQboStampFields(live, baseUrl, realmId, accessToken);
     const customField = statusCustomField(fields, text);
-    if (!customField.length) return false;
-    const current = (live.CustomField || []).find((f: any) => String(f.DefinitionId) === fields.status)?.StringValue;
-    if (current === customField[0].StringValue) return true;
+    const current = customField.length
+      ? (live.CustomField || []).find((f: any) => String(f.DefinitionId) === fields.status)?.StringValue
+      : undefined;
+    if (customField.length && current === customField[0].StringValue) return true;
+
+    // Companies with no Status field used to get no status writeback at all.
+    // Keep one hub-owned line in PrivateNote and replace it on each transition
+    // so retries never append another status line.
+    const note = customField.length
+      ? live.PrivateNote
+      : withHubStatusNote(live.PrivateNote, noteText);
+    if (!customField.length && note === (live.PrivateNote || "")) return true;
+
+    // No delivery-ledger claim here: a status is state, not a message. The
+    // "already shows this" checks above make the write idempotent, and a
+    // once-per-text claim would stop an invoice returning to an earlier
+    // status (error -> "Pending - sending to NRS" on a resubmit).
     const res = await fetch(`${baseUrl}/v3/company/${realmId}/${entity.toLowerCase()}?minorversion=65`, {
       method: "POST",
       headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ Id: qboInvoiceId, SyncToken: live.SyncToken || "0", sparse: true, CustomField: customField }),
+      body: JSON.stringify({
+        Id: qboInvoiceId,
+        SyncToken: live.SyncToken || "0",
+        sparse: true,
+        ...(customField.length ? { CustomField: customField } : { PrivateNote: note }),
+      }),
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      console.warn(`QBO status field not updated for ${entity} ${qboInvoiceId} (${res.status}): ${text.slice(0, 300)}`);
+      const body = await res.text().catch(() => "");
+      console.warn(`QBO status not updated for ${entity} ${qboInvoiceId} (${res.status}): ${body.slice(0, 300)}`);
       return false;
     }
     return true;
@@ -1006,6 +1114,14 @@ export async function writebackToQbo(
   const liveInvoice = await fetchSingleQboInvoice(tenantId, qboId, entity);
   const syncToken: string = liveInvoice.SyncToken || "0";
 
+  // The same stamp can be delivered by a webhook and by archive reconciliation.
+  // Claim the outlet before any outbound call so only one of them writes.
+  const deliveryKey = `${entity}:${qboId}:${irn}:${qrCodeUrl}`;
+  if (!(await claimWriteback(tenantId, qboId, "QBO_IRN", deliveryKey))) {
+    console.log(`QBO writeback skipped for ${clientInvoiceId}: this stamp was already delivered.`);
+    return { skipped: true };
+  }
+
   // 2. Primary writeback: PrivateNote. This field exists on every QBO plan and
   // needs no custom-field setup, so the IRN is always visible on the invoice
   // inside QuickBooks. Existing note text is preserved and the stamp is
@@ -1041,6 +1157,7 @@ ${qrLine}`;
   });
 
   if (!response.ok) {
+    await releaseWriteback(tenantId, qboId, "QBO_IRN", deliveryKey);
     const errText = await response.text();
     throw new Error(
       `QBO Ledger Writeback sparse update failed (${response.status}): ${errText}`,
@@ -1125,6 +1242,10 @@ ${qrLine}`;
     console.warn(`QBO custom field writeback skipped for ${clientInvoiceId}: ${e?.message}`);
   }
 
+  // Reflect the stamped status on the source invoice even when the company has
+  // no Status custom field (setQboInvoiceStatus falls back to PrivateNote).
+  await setQboInvoiceStatus(tenantId, qboId, entity, QBO_STATUS.stamped);
+
   return data;
 }
 
@@ -1168,12 +1289,27 @@ export async function writebackProblemToQbo(
     );
   }
 
-  const note = [
+  const withProblem = [
     existingNote,
     problem,
   ]
     .filter(Boolean)
     .join("\n");
+  // Without a Status field the hub's one status line lives in the note; keep
+  // it in step so it never still says "Resubmitted" under a new rejection.
+  const note = statusField.length ? withProblem : withHubStatusNote(withProblem, qboErrorStatus(problem));
+
+  // A failing job retries several times. Post the reason once, not once per
+  // attempt: the note and the status field must stay readable.
+  const deliveryKey = `${entity}:${qboInvoiceId}:${problem}`;
+  if (existingNote.includes(problem) ||
+      !(await claimWriteback(tenantId, qboInvoiceId, "QBO_PROBLEM", deliveryKey))) {
+    // Same reason as before (e.g. a resubmit failed the same way): the note is
+    // not repeated, but the status must go back to the error from
+    // "Resubmitted - stamp by ...". A no-op when it already shows it.
+    await setQboInvoiceStatus(tenantId, qboInvoiceId, entity, qboErrorStatus(problem));
+    return;
+  }
 
   const url = `${baseUrl}/v3/company/${realmId}/${entity.toLowerCase()}?minorversion=65`;
   const where = { tenantId, OR: [{ qboInvoiceId }, { clientInvoiceId: qboInvoiceId }] };
@@ -1194,6 +1330,7 @@ export async function writebackProblemToQbo(
   });
 
   if (!response.ok) {
+    await releaseWriteback(tenantId, qboInvoiceId, "QBO_PROBLEM", deliveryKey);
     const errText = await response.text();
     await prisma.invoice
       .updateMany({ where, data: { ledgerWritebackStatus: "FAILED" } })

@@ -35,6 +35,8 @@ const ALLOWLIST = [
   'src/test/unit/efsFeedbackEmail.test.ts',
   'src/test/unit/efsInvoiceNumber.test.ts',
   'src/test/unit/qboCreditMemo.test.ts',
+  // Unit test for the writeback delivery ledger; mocks only the Prisma client.
+  'src/test/unit/writebackDedupe.test.ts',
   'src/test/unit/odooInbox.test.ts',
   'src/test/unit/odooWebhook.test.ts',
   'src/test/unit/qrLink.test.ts',

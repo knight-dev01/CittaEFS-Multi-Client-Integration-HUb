@@ -23,8 +23,16 @@ describe('invoiceIngestionSchema — ERP-sourced gateway', () => {
     expect(parsed.customerTin).toBeUndefined();
   });
 
-  it('rejects invoice number with dash (^[A-Z0-9]+$)', () => {
-    expect(() => invoiceIngestionSchema.parse({ ...base, clientInvoiceNumber: 'INV-123' })).toThrow();
+  it('keeps ERP invoice numbers whose CittaEFS form is A-Z/0-9', () => {
+    // Odoo and QBO credit-memo numbers; cittaEfsClient sends INV202600017 / CM1041.
+    for (const n of ['INV/2026/00017', 'CM-1041', 'inv-123']) {
+      expect(invoiceIngestionSchema.parse({ ...base, clientInvoiceNumber: n }).clientInvoiceNumber).toBe(n);
+    }
+  });
+
+  it('rejects an invoice number with nothing CittaEFS can use', () => {
+    expect(() => invoiceIngestionSchema.parse({ ...base, clientInvoiceNumber: '/' })).toThrow();
+    expect(() => invoiceIngestionSchema.parse({ ...base, clientInvoiceNumber: '---' })).toThrow();
   });
 
   it('computes taxable/vat/total with headerDiscount', () => {

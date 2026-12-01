@@ -3,6 +3,7 @@ import { isMailConfigured, sendMail } from "../services/mailer";
 import { buildDigestEmail, buildApprovalDigestEmail, parseRecipientList } from "../lib/errorDigestFormat";
 import { getErpCompanyEmails } from "../services/erpContactEmail";
 import { filterDeliverable, type EmailCheck } from "../services/emailVerify";
+import { claimWriteback, releaseWriteback } from "../lib/writebackDedupe";
 export { buildDigestEmail, buildApprovalDigestEmail, parseRecipientList } from "../lib/errorDigestFormat";
 
 /**
@@ -113,9 +114,17 @@ export async function runErrorDigestCron(opts: { tenantId?: string } = {}): Prom
       const listed = all.slice(0, MAX_ROWS_PER_EMAIL);
       const omitted = all.length - listed.length;
       const mail = buildDigestEmail({ id: tenant.id, companyName: tenant.companyName }, listed, hubUrl, omitted);
-      await sendMail({ to, ...mail });
+      const ids = all.map(e => e.id);
+      const deliveryKey = `${mail.subject}|${ids.join(",")}`;
+      if (!(await claimWriteback(tenantId, ids.join(","), "EMAIL_ERROR", deliveryKey))) continue;
+      try {
+        await sendMail({ to, ...mail });
+      } catch (e) {
+        await releaseWriteback(tenantId, ids.join(","), "EMAIL_ERROR", deliveryKey);
+        throw e;
+      }
       // Mark everything pending for this tenant: the omitted ones were counted in the email.
-      await prisma.validationError.updateMany({ where: { id: { in: all.map(e => e.id) } }, data: { notifiedAt: new Date() } });
+      await prisma.validationError.updateMany({ where: { id: { in: ids } }, data: { notifiedAt: new Date() } });
       report.tenantsEmailed += 1;
       report.errorsEmailed += all.length;
       console.log(`[ErrorDigest] Emailed ${all.length} issue(s) to ${to.length} recipient(s) for tenant ${tenantId}`);
@@ -166,8 +175,16 @@ export async function runApprovalDigestCron(opts: { tenantId?: string } = {}): P
       }
       const listed = all.slice(0, MAX_ROWS_PER_EMAIL).map(i => ({ ...i, irn: i.irn as string }));
       const mail = buildApprovalDigestEmail({ id: tenant.id, companyName: tenant.companyName }, listed, hubUrl, all.length - listed.length);
-      await sendMail({ to, ...mail });
-      await prisma.invoice.updateMany({ where: { id: { in: all.map(i => i.id) } }, data: { feedbackNotifiedAt: new Date() } });
+      const ids = all.map(i => i.id);
+      const deliveryKey = `${mail.subject}|${ids.join(",")}`;
+      if (!(await claimWriteback(tenantId, ids.join(","), "EMAIL_APPROVAL", deliveryKey))) continue;
+      try {
+        await sendMail({ to, ...mail });
+      } catch (e) {
+        await releaseWriteback(tenantId, ids.join(","), "EMAIL_APPROVAL", deliveryKey);
+        throw e;
+      }
+      await prisma.invoice.updateMany({ where: { id: { in: ids } }, data: { feedbackNotifiedAt: new Date() } });
       report.tenantsEmailed += 1;
       report.errorsEmailed += all.length;
       console.log(`[ApprovalDigest] Emailed ${all.length} approval(s) to ${to.length} recipient(s) for tenant ${tenantId}`);

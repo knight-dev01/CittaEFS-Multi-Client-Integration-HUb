@@ -69,6 +69,8 @@ initBullMq().catch(() => {});
 export type QueueablePayload = ValidatedInvoiceIngestion & {
   dbInvoiceId: string;
   tenantErpId?: string;
+  /** Resubmitted because the hub detected a correction to a rejected invoice. */
+  correction?: boolean;
 };
 
 export interface QueueJob<T> {

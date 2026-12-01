@@ -200,6 +200,22 @@ async function startServer() {
       if (res.recoveredCount>0) broadcastEvent({ type:"update", method:"CRON", path:"/qbo/reconcile"});
     } catch(e:any){ console.warn("[Cron] QBO reconcile error:", e.message); }
   }, 60000).unref(); // 60s QBO continuous sync
+  // Rejected / failed ERP invoices: resubmit once something has been corrected
+  // (customer details, registration, item codes, or an edit whose event was lost).
+  let correctionRecheckRunning = false;
+  setInterval(async ()=>{
+    if (correctionRecheckRunning) return;
+    correctionRecheckRunning = true;
+    try {
+      const { runCorrectionRecheckCron } = await import("./src/crons/correctionRecheck");
+      const res = await runCorrectionRecheckCron();
+      if (res.resubmitted>0) {
+        broadcastEvent({ type:"update", method:"CRON", path:"/corrections/recheck"});
+        runWorkerBatch().then(results=>{ if(results.length>0) broadcastEvent({ type:"update", method:"WORKER", path:"/queue/drain"}); }).catch(err=>console.error("[Worker] Queue drain error:",err));
+      }
+    } catch(e:any){ console.warn("[Cron] Correction recheck error:", e.message); }
+    finally { correctionRecheckRunning = false; }
+  }, 5 * 60 * 1000).unref();
   // Odoo continuous poll — every second by default (ODOO_POLL_INTERVAL_MS).
   // A tick is skipped while the previous one is still running, and a tenant
   // whose Odoo is unreachable is paused for 30s instead of erroring every tick.

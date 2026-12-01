@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { prisma } from "../lib/prisma";
+import { claimWriteback, releaseWriteback } from "../lib/writebackDedupe";
 
 export type MerchantWebhookEvent = "invoice.authorized" | "invoice.rejected";
 
@@ -112,6 +113,12 @@ export async function dispatchMerchantWebhook(
     const url = invoice.callbackUrl || defaultUrl;
     if (!url) return { delivered: false, reason: "no-callback-configured" };
     if (!secret) return { delivered: false, reason: "no-secret-configured" };
+    // A retried job must not send the same callback again. The timestamp in
+    // the payload changes per call, so the delivery key uses stable state.
+    const deliveryKey = `${event}:${invoice.status}:${invoice.irn || ""}:${invoice.ledgerWritebackStatus}`;
+    if (!(await claimWriteback(tenantId, invoiceId, "MERCHANT_WEBHOOK", deliveryKey))) {
+      return { delivered: false, reason: "already-delivered" };
+    }
     const payload = buildMerchantWebhookPayload(event, invoice);
     const rawBody = JSON.stringify(payload);
     const signature = signWebhookPayload(rawBody, secret);
@@ -130,6 +137,7 @@ export async function dispatchMerchantWebhook(
         signal: controller.signal as any,
       });
       const ok = res.status >= 200 && res.status < 300;
+      if (!ok) await releaseWriteback(tenantId, invoiceId, "MERCHANT_WEBHOOK", deliveryKey);
       return ok
         ? { delivered: true, httpStatus: res.status }
         : { delivered: false, httpStatus: res.status, reason: `http-${res.status}` };

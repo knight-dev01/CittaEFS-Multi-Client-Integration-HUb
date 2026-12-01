@@ -338,6 +338,22 @@ model WebhookDelivery {
   @@map("webhook_deliveries")
 }
 
+/// One delivery per writeback outlet and payload. Claimed before an outbound
+/// call and released when the call fails, so retries cannot spam the source
+/// ERP, the merchant callback or the client's inbox with the same message.
+model WritebackDelivery {
+  id         String   @id @default(uuid())
+  tenantId   String   @map("tenant_id")
+  scopeKey   String   @map("scope_key") // source invoice id, error row id or batch id
+  outlet     String // QBO_STATUS, QBO_IRN, QBO_PROBLEM, ODOO_IRN, ODOO_PROBLEM, ODOO_STATUS, MERCHANT_WEBHOOK, EMAIL_ERROR, EMAIL_APPROVAL
+  payloadKey String   @map("payload_key") // short sha256 of the exact payload
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@unique([tenantId, scopeKey, outlet, payloadKey])
+  @@index([tenantId, createdAt])
+  @@map("writeback_deliveries")
+}
+
 /// One connectivity probe of a source ERP connection or the CittaEFS gateway.
 /// Written by the connectivity cron and the Connections "Test" button; read by
 /// GET /api/metrics/uptime to compute uptime. Rows older than 30 days are pruned.

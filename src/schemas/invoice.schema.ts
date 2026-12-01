@@ -1,5 +1,6 @@
 import { z } from "zod";
 import crypto from "crypto";
+import { toEfsInvoiceNumber } from "../lib/efsInvoiceNumber";
 
 // Line Item Schema — extended for gold template (Linenumber, UnitCode, TaxCategory, explicit amounts)
 export const invoiceLineItemSchema = z.object({
@@ -27,7 +28,17 @@ export const invoiceLineItemSchema = z.object({
 export const invoiceIngestionSchema = z
   .object({
     tenantId: z.string().min(1, "Tenant ID is required"),
-    clientInvoiceNumber: z.string().min(1, "Client Invoice Number is required").regex(/^[A-Z0-9]+$/, "Invoice Number must be ONLY CAPS A-Z + NUMBERS, no dash/underscore/lowercase"),
+    // The ERP's own number ("INV/2026/00017", "CM-1041") is kept here so the
+    // hub can match it to its invoice row; cittaEfsClient sends CittaEFS the
+    // A-Z/0-9 form (lib/efsInvoiceNumber). Only a number with nothing usable
+    // in it (e.g. an Odoo draft "/") is refused.
+    clientInvoiceNumber: z
+      .string()
+      .min(1, "Client Invoice Number is required")
+      .refine(
+        (v) => /^[A-Z0-9]+$/.test(toEfsInvoiceNumber(v)),
+        "Invoice Number must contain letters or digits (CittaEFS receives it as A-Z and 0-9 only)",
+      ),
     documentNumber: z.string().optional(), // spec: distinct from Invoice Number, optional
     invoiceType: z
       .enum(["STANDARD", "CREDIT_NOTE", "DEBIT_NOTE", "CANCELLATION"])

@@ -256,6 +256,18 @@ CREATE TABLE "webhook_deliveries" (
     CONSTRAINT "webhook_deliveries_pkey" PRIMARY KEY ("id")
 );
 
+-- CreateTable
+CREATE TABLE "writeback_deliveries" (
+    "id" TEXT NOT NULL,
+    "tenant_id" TEXT NOT NULL,
+    "scope_key" TEXT NOT NULL,
+    "outlet" TEXT NOT NULL,
+    "payload_key" TEXT NOT NULL,
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "writeback_deliveries_pkey" PRIMARY KEY ("id")
+);
+
 -- CreateIndex
 CREATE INDEX "tenant_erps_tenant_id_idx" ON "tenant_erps"("tenant_id");
 
@@ -334,6 +346,12 @@ CREATE INDEX "webhook_deliveries_tenant_id_received_at_idx" ON "webhook_deliveri
 -- CreateIndex
 CREATE UNIQUE INDEX "webhook_deliveries_webhook_id_key" ON "webhook_deliveries"("webhook_id");
 
+-- CreateIndex
+CREATE UNIQUE INDEX "writeback_deliveries_tenant_scope_outlet_payload_key" ON "writeback_deliveries"("tenant_id", "scope_key", "outlet", "payload_key");
+
+-- CreateIndex
+CREATE INDEX "writeback_deliveries_tenant_created_idx" ON "writeback_deliveries"("tenant_id", "created_at");
+
 -- AddForeignKey
 ALTER TABLE "tenant_erps" ADD CONSTRAINT "tenant_erps_tenant_id_fkey" FOREIGN KEY ("tenant_id") REFERENCES "tenants"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
@@ -366,4 +384,7 @@ ALTER TABLE "integrations" ADD CONSTRAINT "integrations_tenant_id_fkey" FOREIGN 
 
 -- AddForeignKey
 ALTER TABLE "queue_jobs" ADD CONSTRAINT "queue_jobs_tenant_id_fkey" FOREIGN KEY ("tenant_id") REFERENCES "tenants"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "writeback_deliveries" ADD CONSTRAINT "writeback_deliveries_tenant_fkey" FOREIGN KEY ("tenant_id") REFERENCES "tenants"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 

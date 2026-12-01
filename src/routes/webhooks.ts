@@ -306,6 +306,13 @@ router.post("/api/webhooks/qbo", async (req, res) => {
       }
     }
 
+    // Send what was just ingested to CittaEFS now, not on the next 5s drain
+    // tick (same as the Odoo webhook). runWorkerBatch coalesces overlapping calls.
+    import("../workers/invoiceWorker")
+      .then(({ runWorkerBatch }) => runWorkerBatch())
+      .then((r) => { if (r.length > 0) broadcastEvent({ type: "update", method: "WORKER", path: "/queue/drain" }); })
+      .catch((err) => logger.error("[QBO Webhook] worker drain failed", { err: err?.message }));
+
     res.status(200).json({ status: "ACCEPTED" });
   } catch (e: any) {
     console.error("[QBO Webhook Error]:", e);

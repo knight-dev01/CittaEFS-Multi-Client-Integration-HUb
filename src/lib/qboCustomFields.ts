@@ -78,6 +78,22 @@ export const QBO_STATUS = {
   stamped: "Stamped by NRS",
 } as const;
 
+const HUB_STATUS_NOTE_PREFIX = "CittaEFS status: ";
+
+/**
+ * Companies without a Status custom field still need to see where the invoice
+ * is. Keep one hub-owned line in PrivateNote and replace it on each transition
+ * so the note never grows with every retry.
+ */
+export function withHubStatusNote(existingNote: string | null | undefined, text: string): string {
+  const kept = String(existingNote || "")
+    .split(/\r?\n/)
+    .filter(line => !line.startsWith(HUB_STATUS_NOTE_PREFIX))
+    .join("\n")
+    .trim();
+  return [kept, `${HUB_STATUS_NOTE_PREFIX}${text}`].filter(Boolean).join("\n");
+}
+
 /** A short error label for the status field; the full reason is in the Memo. */
 export function qboErrorStatus(problem: string): string {
   const p = (problem || "").toLowerCase();
