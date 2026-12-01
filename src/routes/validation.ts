@@ -317,7 +317,8 @@ router.get("/api/metrics", async (req: any, res) => {
     const totalInvoices = await prisma.invoice.count({ where: Object.keys(invWhere).length ? invWhere : undefined });
     // successRate includes SIGNED (NRS signed) as well as APPROVED — both are verified states
     const approvedInvoices = await prisma.invoice.count({ where: { ...invWhere, status: { in: ["APPROVED", "SIGNED"] } } });
-    const tenantsCount = await prisma.tenant.count({ where: req.user && req.user.role !== "ADMIN" ? { id: req.user.tenantId } : undefined });
+    // One workspace in scope when a tenant is selected; otherwise every workspace the caller can see.
+    const tenantsCount = scoped.tenantId ? 1 : await prisma.tenant.count({ where: req.user && req.user.role !== "ADMIN" ? { id: req.user.tenantId } : undefined });
     const openErrors = await prisma.validationError.count({ where: { ...(scoped.tenantId ? { tenantId: scoped.tenantId } : {}), status: "OPEN" } });
 
     const successRate = totalInvoices > 0 ? Number(((approvedInvoices / totalInvoices) * 100).toFixed(2)) : 0;
@@ -325,12 +326,13 @@ router.get("/api/metrics", async (req: any, res) => {
     let averageLatencyMs = 0;
     let cittaGatewayStatus: string = "ONLINE";
     try {
-      const recentJobs = await prisma.queueJob.findMany({ where: { status: "COMPLETED" }, orderBy: { updatedAt: "desc" }, take: 20 });
+      const jobScope = scoped.tenantId ? { tenantId: scoped.tenantId } : {};
+      const recentJobs = await prisma.queueJob.findMany({ where: { ...jobScope, status: "COMPLETED" }, orderBy: { updatedAt: "desc" }, take: 20 });
       if (recentJobs.length) {
         const latencies = recentJobs.map((j:any) => new Date(j.updatedAt).getTime() - new Date(j.createdAt).getTime()).filter((v:number)=> v>0 && v<60000);
         if (latencies.length) averageLatencyMs = Math.round(latencies.reduce((a:number,b:number)=>a+b,0)/latencies.length);
       }
-      const lastDLQ = await prisma.queueJob.findFirst({ where: { status: "DLQ" }, orderBy: { updatedAt: "desc" } });
+      const lastDLQ = await prisma.queueJob.findFirst({ where: { ...jobScope, status: "DLQ" }, orderBy: { updatedAt: "desc" } });
       if (lastDLQ && Date.now() - new Date(lastDLQ.updatedAt).getTime() < 5*60*1000) cittaGatewayStatus = "DEGRADED";
       else if (!recentJobs.length) cittaGatewayStatus = "UNKNOWN";
     } catch {}

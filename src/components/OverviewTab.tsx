@@ -186,7 +186,7 @@ export function OverviewTab() {
             <StatTile
               label="Invoices processed"
               value={metrics.totalInvoicesProcessed.toLocaleString()}
-              note={`${metrics.activeTenantsCount} workspace${metrics.activeTenantsCount === 1 ? '' : 's'} in scope`}
+              note="In this workspace"
             />
             <StatTile
               label="Stamp success rate"
@@ -196,7 +196,7 @@ export function OverviewTab() {
             <StatTile
               label="Average latency"
               value={metrics.averageLatencyMs ? `${(metrics.averageLatencyMs / 1000).toFixed(1)}s` : '—'}
-              note="Last 20 completed queue jobs"
+              note="Last 20 completed jobs in this workspace"
             />
             <StatTile
               label="Open validation errors"

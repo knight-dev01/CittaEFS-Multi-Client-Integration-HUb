@@ -271,7 +271,8 @@ function TargetPanel({ target, windowHours, windowLabel, nowMs }: {
   );
 }
 
-export function ConnectivityUptimeCard({ tenantId }: { tenantId: string }) {
+/** tenantId omitted: the gateway and every ERP connection (admin view). */
+export function ConnectivityUptimeCard({ tenantId }: { tenantId?: string }) {
   const [hours, setHours] = useState<WindowHours>(24);
   const [data, setData] = useState<ConnectivityUptime | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -285,7 +286,7 @@ export function ConnectivityUptimeCard({ tenantId }: { tenantId: string }) {
 
   const load = useCallback(async () => {
     try {
-      const res = await fetchWithAuth(`/api/metrics/uptime?tenantId=${encodeURIComponent(tenantId)}&hours=${hours}`);
+      const res = await fetchWithAuth(`/api/metrics/uptime?${tenantId ? `tenantId=${encodeURIComponent(tenantId)}&` : ""}hours=${hours}`);
       setData(await parseJsonResponse<ConnectivityUptime>(res));
       setError(null);
     } catch (e: any) {

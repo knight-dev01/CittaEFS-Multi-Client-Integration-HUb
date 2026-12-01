@@ -20,8 +20,15 @@ function formatTimestamp(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-export function AuditLogTab() {
-  const { activeTenant, isBgRefreshing } = useHub() as any;
+/**
+ * allWorkspaces: the admin view, every workspace's trail with a Workspace
+ * column. Otherwise only the active workspace.
+ */
+export function AuditLogTab({ allWorkspaces = false }: { allWorkspaces?: boolean } = {}) {
+  const { activeTenant, tenants, isBgRefreshing } = useHub() as any;
+  // Empty string = every workspace (the API scopes an admin to all when tenantId is omitted).
+  const scopeId: string | null = allWorkspaces ? '' : (activeTenant?.id ?? null);
+  const tenantName = (id: string) => (tenants || []).find((t: any) => t.id === id)?.name || id;
 
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -43,15 +50,12 @@ export function AuditLogTab() {
   }, [searchTerm]);
 
   const loadEntries = useCallback(async () => {
-    if (!activeTenant?.id) return;
+    if (scopeId === null) return;
     setIsLoading(true);
     setLoadError(null);
     try {
-      const params = new URLSearchParams({
-        tenantId: activeTenant.id,
-        page: String(page),
-        limit: '25',
-      });
+      const params = new URLSearchParams({ page: String(page), limit: '25' });
+      if (scopeId) params.set('tenantId', scopeId);
       if (actionFilter !== 'ALL') params.set('action', actionFilter);
       if (debouncedSearch) params.set('q', debouncedSearch);
 
@@ -64,18 +68,18 @@ export function AuditLogTab() {
     } finally {
       setIsLoading(false);
     }
-  }, [activeTenant?.id, page, actionFilter, debouncedSearch]);
+  }, [scopeId, page, actionFilter, debouncedSearch]);
 
   useEffect(() => {
     loadEntries();
   }, [loadEntries]);
 
   useEffect(() => {
-    if (!activeTenant?.id) return;
+    if (scopeId === null) return;
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetchWithAuth(`/api/audit-logs/actions?tenantId=${encodeURIComponent(activeTenant.id)}`);
+        const res = await fetchWithAuth(scopeId ? `/api/audit-logs/actions?tenantId=${encodeURIComponent(scopeId)}` : '/api/audit-logs/actions');
         const data = await parseJsonResponse<string[]>(res);
         if (!cancelled) setActions(Array.isArray(data) ? data : []);
       } catch {
@@ -83,9 +87,9 @@ export function AuditLogTab() {
       }
     })();
     return () => { cancelled = true; };
-  }, [activeTenant?.id]);
+  }, [scopeId]);
 
-  if (!activeTenant) {
+  if (scopeId === null) {
     return <p className="py-16 text-center text-sm text-ink-soft">No workspace — connect an ERP to read its audit trail.</p>;
   }
 
@@ -97,7 +101,9 @@ export function AuditLogTab() {
     <div className="space-y-6">
       <PageHeader
         title="Audit log"
-        subtitle={<>Every recorded mutation for <span className="font-medium text-ink">{activeTenant.name}</span>, newest first.</>}
+        subtitle={allWorkspaces
+          ? <>Every recorded mutation across all ERP workspaces, newest first.</>
+          : <>Every recorded mutation for <span className="font-medium text-ink">{activeTenant.name}</span>, newest first.</>}
         actions={(
           <Button variant="secondary" onClick={loadEntries} disabled={busy}>
             <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
@@ -163,6 +169,7 @@ export function AuditLogTab() {
                 <tr className="border-b border-line bg-panel-muted text-xs font-medium text-ink-soft">
                   <th className="w-9 py-3 pl-4" />
                   <th className="py-3 pr-4">When</th>
+                  {allWorkspaces && <th className="py-3 pr-4">Workspace</th>}
                   <th className="py-3 pr-4">Action</th>
                   <th className="py-3 pr-4">Entity</th>
                   <th className="py-3 pr-4">Reference</th>
@@ -185,6 +192,7 @@ export function AuditLogTab() {
                           </span>
                         </td>
                         <td className="whitespace-nowrap py-3 pr-4 text-xs text-ink-soft">{formatTimestamp(entry.createdAt)}</td>
+                        {allWorkspaces && <td className="max-w-40 truncate py-3 pr-4 text-xs text-ink-soft" title={entry.tenantId}>{tenantName(entry.tenantId)}</td>}
                         <td className="py-3 pr-4">
                           <span className="inline-flex w-max items-center rounded-md border border-line bg-panel-muted px-1.5 py-0.5 text-xs font-medium text-ink-soft">
                             {entry.action}
@@ -200,7 +208,7 @@ export function AuditLogTab() {
                       {isExpanded && (
                         <tr className="bg-panel-muted/60">
                           <td />
-                          <td colSpan={6} className="space-y-2 py-4 pr-5">
+                          <td colSpan={allWorkspaces ? 7 : 6} className="space-y-2 py-4 pr-5">
                             <p className="text-sm text-ink">{entry.details}</p>
                             <p className="break-all font-mono text-xs text-ink-faint">
                               sha256 {entry.sha256PayloadHash}
