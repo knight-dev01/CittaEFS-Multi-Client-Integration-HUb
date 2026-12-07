@@ -182,7 +182,7 @@ Both extracted from CittaEFS's own bulk-upload template.
 - `getCittaCodeType()` — classifies by **set membership** (not string prefix), since both catalogs are bare numeric and otherwise indistinguishable
 - `searchCittaCodes()` — backed by a hand-built `SEARCH_ALIASES` map (e.g. laptop → `8471.30`) because official ISIC/customs names don't match how people actually search
 
-`src/data/invoiceTemplateReference.ts` and `src/data/seedData.json` support the Excel gold-template ingestion path and dev seeding respectively.
+`src/data/invoiceTemplateReference.ts` supports the Excel gold-template ingestion path.
 
 ---
 
