@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { qrLinkFor } from "../lib/qrLink";
+import { findOdooStampFields, odooStampValues } from "../lib/odooStampFields";
 import { PrismaClient } from "@prisma/client";
 import { getDatabaseUrl } from "../config/dbConfig";
 import {
@@ -972,6 +973,41 @@ export async function postOdooStatusNote(
 }
 
 /**
+ * Puts the IRN / QR into the client's own custom fields on the invoice (see
+ * lib/odooStampFields), so they can be printed on the invoice PDF. Best-effort:
+ * the chatter note already carries the stamp, so a missing field or a refused
+ * write is logged and never fails the writeback.
+ */
+async function writeOdooStampFields(
+  creds: OdooCredentials,
+  moveId: number,
+  clientInvoiceId: string,
+  stamp: { irn: string; qrPngBase64: string | null; qrLink: string | null },
+): Promise<void> {
+  try {
+    const fields = await callOdoo(creds.url, "object", "execute_kw", [
+      creds.database, creds.uid, creds.apiKey,
+      "ir.model.fields", "search_read",
+      [[["model", "=", "account.move"], ["name", "=like", "x_%"]]],
+      { fields: ["name", "field_description", "ttype", "readonly"] },
+    ]);
+    const values = odooStampValues(findOdooStampFields(Array.isArray(fields) ? fields : []), stamp);
+    if (!Object.keys(values).length) {
+      console.log(`Odoo invoice ${clientInvoiceId}: no custom IRN / QR field on invoices - stamp is in the chatter only.`);
+      return;
+    }
+    await callOdoo(creds.url, "object", "execute_kw", [
+      creds.database, creds.uid, creds.apiKey,
+      "account.move", "write",
+      [[moveId], values],
+    ]);
+    console.log(`Odoo invoice ${clientInvoiceId}: stamp written to ${Object.keys(values).join(", ")}`);
+  } catch (e: any) {
+    console.warn(`Odoo IRN / QR fields not written for ${clientInvoiceId}: ${e?.message} - stamp is in the chatter.`);
+  }
+}
+
+/**
  * Writes the IRN and QR code URL back to Odoo as a chatter (message_post) entry
  * on the source account.move record. Odoo has no guaranteed custom fields on a
  * client's instance, so the universal notes/log API is used instead of QBO's
@@ -989,6 +1025,19 @@ export async function writebackToOdoo(
   const invoice = await prisma.invoice.findFirst({ where: { tenantId, clientInvoiceId } });
   if (!invoice || !invoice.odooInvoiceId) {
     throw new Error(`No Odoo invoice id on file for ${clientInvoiceId} (tenant ${tenantId})`);
+  }
+
+  // The same stamp can come from the worker, a webhook, the archive check and
+  // the writeback retry. Claim it before anything is created in Odoo, so a
+  // repeat delivery adds neither a second note nor a second QR file.
+  const deliveryKey = `${invoice.odooInvoiceId}:${irn}:${qrCodeUrl}`;
+  if (!(await claimWriteback(tenantId, invoice.odooInvoiceId, "ODOO_IRN", deliveryKey))) {
+    // A claim is released whenever the post fails, so a held one means it landed.
+    await prisma.invoice.updateMany({
+      where: { tenantId, clientInvoiceId },
+      data: { ledgerWritebackStatus: "SYNCED" },
+    }).catch(() => {});
+    return { success: true, skipped: true };
   }
 
   // CittaEFS delivers the QR as a base64 PNG (data URI). Attach it to the
@@ -1021,24 +1070,36 @@ export async function writebackToOdoo(
   // The hub's QR page opens, prints and downloads the QR without a CittaEFS login.
   const qrPage = qrLinkFor(invoice.id);
   const link = (href: string, text: string) => `<a href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(text)}</a>`;
-  const qrHtml = qrPage
-    ? `QR code: ${link(qrPage, "open / download")}${attachmentIds.length ? " (also attached below)" : ""}`
-    : isImage
-      ? escapeHtml(attachmentIds.length ? "QR code attached below." : "QR code available on the CittaEFS portal.")
-      : `QR code: ${link(qrCodeUrl, qrCodeUrl)}`;
+  // An IRN can be issued before CittaEFS sends the QR. Say so: the QR, when it
+  // arrives, is a new delivery (the key includes it) and posts its own note.
+  const qrHtml = !qrCodeUrl
+    ? escapeHtml("QR code: not yet received from CittaEFS.")
+    : qrPage
+      ? `QR code: ${link(qrPage, "open / download")}${attachmentIds.length ? " (also attached below)" : ""}`
+      : isImage
+        ? escapeHtml(attachmentIds.length ? "QR code attached below." : "QR code available on the CittaEFS portal.")
+        : `QR code: ${link(qrCodeUrl, qrCodeUrl)}`;
   const body = `<p><b>CittaEFS Compliance Stamp</b><br/>IRN: ${escapeHtml(irn)}<br/>${qrHtml}</p>`;
-  const deliveryKey = `${invoice.odooInvoiceId}:${irn}:${qrCodeUrl}`;
-  if (!(await claimWriteback(tenantId, invoice.odooInvoiceId, "ODOO_IRN", deliveryKey))) {
-    return { success: true, skipped: true };
-  }
   let inboxNotified: number;
   try {
     ({ inboxNotified } = await postOdooInvoiceMessage(creds, Number(invoice.odooInvoiceId), body, attachmentIds));
   } catch (e) {
     await releaseWriteback(tenantId, invoice.odooInvoiceId, "ODOO_IRN", deliveryKey);
+    // Remove the QR file made for this note, so a retry does not leave a second copy.
+    if (attachmentIds.length) {
+      await callOdoo(creds.url, "object", "execute_kw", [
+        creds.database, creds.uid, creds.apiKey, "ir.attachment", "unlink", [attachmentIds],
+      ]).catch(() => {});
+    }
     throw e;
   }
   if (inboxNotified) console.log(`Odoo Inbox: notified ${inboxNotified} user(s) for invoice ${clientInvoiceId}`);
+
+  await writeOdooStampFields(creds, Number(invoice.odooInvoiceId), clientInvoiceId, {
+    irn,
+    qrPngBase64: isImage ? qrCodeUrl.slice(qrCodeUrl.indexOf(",") + 1) : null,
+    qrLink: qrCodeUrl ? qrPage || (/^https?:\/\//i.test(qrCodeUrl) ? qrCodeUrl : null) : null,
+  });
 
   console.log(`Odoo Ledger Writeback completed successfully for invoice ${clientInvoiceId}`);
 

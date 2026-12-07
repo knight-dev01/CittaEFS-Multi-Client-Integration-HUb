@@ -38,6 +38,11 @@ describe('QBO IRN / QR custom fields', () => {
     expect(qrFieldValue('https://example.com/a/very/long/verification/path/123')).toBe('See QR attachment');
   });
 
+  it('never points at an attachment when CittaEFS sent no QR', () => {
+    expect(qrFieldValue('')).toBe('QR not yet received');
+    expect(qrFieldValue(null)).toBe('QR not yet received');
+  });
+
   it('finds a Status or Info field and never reuses the IRN/QR fields for it', () => {
     expect(findQboStampFields([{ DefinitionId: '1', Name: 'info' }, { DefinitionId: '2', Name: 'IRN' }], null))
       .toEqual({ irn: '2', qr: undefined, status: '1' });

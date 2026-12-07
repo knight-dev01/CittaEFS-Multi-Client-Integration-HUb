@@ -18,7 +18,7 @@ import {
 import type { OAuthProvider } from "../connectors";
 import { findRememberedCode } from "../lib/codeMemory";
 import { qrLinkFor } from "../lib/qrLink";
-import { findQboStampFields, qrFieldValue, qboErrorStatus, QBO_CUSTOM_FIELD_MAX, QBO_STATUS, withHubStatusNote, type QboStampFieldIds } from "../lib/qboCustomFields";
+import { findQboStampFields, qrFieldValue, qboErrorStatus, QBO_CUSTOM_FIELD_MAX, QBO_QR_PENDING_LINE, QBO_STATUS, withHubStatusNote, withQboStampNote, type QboStampFieldIds } from "../lib/qboCustomFields";
 
 const prisma = new PrismaClient({
   datasources: { db: { url: getDatabaseUrl() } },
@@ -1119,6 +1119,11 @@ export async function writebackToQbo(
   const deliveryKey = `${entity}:${qboId}:${irn}:${qrCodeUrl}`;
   if (!(await claimWriteback(tenantId, qboId, "QBO_IRN", deliveryKey))) {
     console.log(`QBO writeback skipped for ${clientInvoiceId}: this stamp was already delivered.`);
+    // A claim is released whenever the write fails, so a held one means it landed.
+    await prisma.invoice.updateMany({
+      where: { tenantId, clientInvoiceId: hubClientInvoiceId },
+      data: { ledgerWritebackStatus: "SYNCED" },
+    }).catch(() => {});
     return { skipped: true };
   }
 
@@ -1136,19 +1141,19 @@ export async function writebackToQbo(
   // A base64 data URI would blow past PrivateNote's size limit and is
   // unreadable to a human, so the note carries a link: the hub's QR page
   // (open, print, download; no CittaEFS login), else CittaEFS's own link.
+  // An IRN can be issued before CittaEFS sends the QR: say so rather than
+  // point at an attachment that does not exist. The QR, when it arrives later,
+  // is a new delivery (the key includes it) and replaces that line.
+  const hasQr = Boolean(qrCodeUrl);
   const qrPage = qrLinkFor(hubInvoice?.id);
-  const qrLine = qrPage
-    ? `QR code: ${qrPage}`
-    : qrCodeUrl && !qrCodeUrl.startsWith("data:")
-      ? `Verify: ${qrCodeUrl}`
-      : "QR code: attached to this invoice";
-  const stamp = `CittaEFS e-invoice stamped - IRN: ${irn}
-${qrLine}`;
-
-  const existingNote: string = liveInvoice.PrivateNote || "";
-  const note = existingNote.includes(irn)
-    ? existingNote
-    : [existingNote, stamp].filter(Boolean).join("\n");
+  const qrLine = !hasQr
+    ? QBO_QR_PENDING_LINE
+    : qrPage
+      ? `QR code: ${qrPage}`
+      : !qrCodeUrl.startsWith("data:")
+        ? `Verify: ${qrCodeUrl}`
+        : "QR code: attached to this invoice";
+  const note = withQboStampNote(liveInvoice.PrivateNote, irn, qrLine);
 
   const response = await fetch(url, {
     method: "POST",
@@ -1219,7 +1224,7 @@ ${qrLine}`;
       customFields.push({ DefinitionId: fields.irn, Type: "StringType", StringValue: irn.slice(0, QBO_CUSTOM_FIELD_MAX) });
     }
     if (fields.qr) {
-      customFields.push({ DefinitionId: fields.qr, Type: "StringType", StringValue: qrFieldValue(qrPage || qrCodeUrl).slice(0, QBO_CUSTOM_FIELD_MAX) });
+      customFields.push({ DefinitionId: fields.qr, Type: "StringType", StringValue: qrFieldValue(hasQr ? qrPage || qrCodeUrl : "").slice(0, QBO_CUSTOM_FIELD_MAX) });
     }
     customFields.push(...statusCustomField(fields, QBO_STATUS.stamped));
     if (!customFields.length) {

@@ -58,6 +58,19 @@ export function stampFromArchiveRecord(record: any): ArchiveStamp | null {
   return { irn: String(irn), csid: readField(record, "csid") ?? null, qrCodeUrl, status: status ? String(status) : null };
 }
 
+/**
+ * Rows stamped before Dec 2026 may hold an invented "nrs.portal.gov/verify"
+ * link where CittaEFS sent no QR. It is not a real QR and is never written to
+ * an ERP: treat it as no QR.
+ */
+export const INVENTED_QR_PREFIX = "https://nrs.portal.gov/verify";
+
+/** The stored QR when it is one CittaEFS actually sent, else "". */
+export function realQrCode(value: string | null | undefined): string {
+  const v = String(value || "").trim();
+  return !v || v.startsWith(INVENTED_QR_PREFIX) ? "" : v;
+}
+
 export interface ArchiveIndex {
   /** By the hub's own invoice id, echoed back in the record's metadata. */
   byHubInvoiceId: Map<string, any>;

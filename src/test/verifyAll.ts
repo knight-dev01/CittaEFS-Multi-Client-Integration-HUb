@@ -1633,7 +1633,7 @@ async function runAllTests() {
     let inboxPost: any = null;
     nock(testOdooUrl)
       .post("/jsonrpc")
-      .times(3)
+      .times(4)
       .reply(200, (_uri, body: any) => {
         const [, , , model, method, , kwargs] = body?.params?.args || [];
         let result: any = true;

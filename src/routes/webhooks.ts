@@ -9,7 +9,7 @@ import { cittaEfsClient } from "../services/cittaEfsClient";
 import { writeProblemBackToSourceErp } from "../lib/erpProblemWriteback";
 import { dispatchMerchantWebhook } from "../services/merchantWebhook";
 import { toEfsInvoiceNumber } from "../lib/efsInvoiceNumber";
-import { pickWebhookInvoice } from "../lib/efsArchive";
+import { pickWebhookInvoice, realQrCode } from "../lib/efsArchive";
 import { hubInvoiceIdFrom } from "../lib/sourceErpTag";
 
 const router = Router();
@@ -183,14 +183,16 @@ async function handleCittaEfsWebhook(req: any, res: any) {
       // arrives here asynchronously. Complete the ERP writeback + merchant
       // callback on the first signed/transmitted event (the reconciliation
       // cron performs the same recovery if this webhook never arrives).
+      // No QR in this event: write the IRN and say the QR is still to come.
+      // Never invent a verification link in its place.
+      const qr = updateData.qrCodeUrl ? String(updateData.qrCodeUrl) : "";
       const stampedNow = Boolean(irn) && stampedEvent && inv.status !== "APPROVED";
-      if (stampedNow) {
-        const qr =
-          (qrCode &&
-            (qrCode.startsWith("data:")
-              ? qrCode
-              : `data:image/png;base64,${qrCode}`)) ||
-          `https://nrs.portal.gov/verify?irn=${irn}`;
+      // CittaEFS can send the QR in a later event (signed, then transmitted).
+      // Attach it to the ERP invoice when the stored one was missing.
+      const lateQr =
+        !stampedNow && Boolean(irn) && Boolean(qr) && inv.status === "APPROVED" &&
+        inv.irn === irn && !realQrCode(inv.qrCodeUrl);
+      if (stampedNow || lateQr) {
         const result = await cittaEfsClient
           .executeClientLedgerWriteback(inv.tenantId, inv.clientInvoiceId, irn, qr)
           .catch(() => ({ synced: false } as const));
@@ -199,6 +201,8 @@ async function handleCittaEfsWebhook(req: any, res: any) {
             .update({ where: { id: inv.id }, data: { ledgerWritebackStatus: "SYNCED" } })
             .catch(() => {});
         }
+      }
+      if (stampedNow) {
         dispatchMerchantWebhook(inv.tenantId, inv.id, "invoice.authorized").catch(
           () => {},
         );

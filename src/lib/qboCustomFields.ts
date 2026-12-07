@@ -94,6 +94,26 @@ export function withHubStatusNote(existingNote: string | null | undefined, text:
   return [kept, `${HUB_STATUS_NOTE_PREFIX}${text}`].filter(Boolean).join("\n");
 }
 
+/** The PrivateNote QR line while CittaEFS has issued the IRN but no QR. */
+export const QBO_QR_PENDING_LINE = "QR code: not yet received from CittaEFS";
+
+/**
+ * Adds the stamp (IRN + QR line) to an invoice's PrivateNote once. When the
+ * note already carries this IRN, only a "not yet received" QR line is
+ * replaced (the QR arrived after the IRN); otherwise the note is unchanged,
+ * so redeliveries never stack lines.
+ */
+export function withQboStampNote(existingNote: string | null | undefined, irn: string, qrLine: string): string {
+  const note = String(existingNote || "");
+  if (!note.includes(irn)) {
+    return [note, `CittaEFS e-invoice stamped - IRN: ${irn}\n${qrLine}`].filter(Boolean).join("\n");
+  }
+  if (qrLine !== QBO_QR_PENDING_LINE && note.includes(QBO_QR_PENDING_LINE)) {
+    return note.replace(QBO_QR_PENDING_LINE, qrLine);
+  }
+  return note;
+}
+
 /** A short error label for the status field; the full reason is in the Memo. */
 export function qboErrorStatus(problem: string): string {
   const p = (problem || "").toLowerCase();
@@ -106,8 +126,12 @@ export function qboErrorStatus(problem: string): string {
   return "Error - see memo";
 }
 
+/** Shown where the QR goes when CittaEFS has issued the IRN but no QR yet. */
+export const QR_NOT_YET_RECEIVED = 'QR not yet received';
+
 /** What goes in the QR field: a short verification link, else a pointer to the attachment. */
 export function qrFieldValue(qrCodeUrl: string | null | undefined): string {
+  if (!qrCodeUrl) return QR_NOT_YET_RECEIVED;
   if (qrCodeUrl && /^https?:\/\//i.test(qrCodeUrl) && qrCodeUrl.length <= QBO_CUSTOM_FIELD_MAX) return qrCodeUrl;
   return 'See QR attachment';
 }
