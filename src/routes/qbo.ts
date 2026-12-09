@@ -4,6 +4,8 @@ import {
   generateSha256,
   safeAuditLogCreate,
   renderOAuthBridgeHtml,
+  resolveTenantId,
+  TENANT_REQUIRED_ERROR,
 } from "../lib/serverHelpers";
 import { createOAuthConnectionRouter, runPagedSync } from "../connectors";
 import {
@@ -31,7 +33,7 @@ router.use(
     platformLabel: "QuickBooks Online",
     provider: QBO_OAUTH_PROVIDER,
     resolveTenantId: (req) =>
-      (req.query.tenantId as string) || req.user?.tenantId || "tenant_qbo_smb",
+      resolveTenantId(req.query.tenantId, req.user?.tenantId) || "",
     getRedirectUri: () => process.env.QBO_REDIRECT_URI || "",
     buildState: async (_req, tenantId) => ({
       environment: await getTenantQboEnvironment(tenantId),
@@ -98,7 +100,8 @@ router.post("/api/integrations/qbo/environment", async (req: any, res) => {
     if (userRole && !["ADMIN", "INTEGRATION_MANAGER"].includes(userRole)) {
       return res.status(403).json({ success: false, error: "Forbidden: Requires ADMIN or INTEGRATION_MANAGER role" });
     }
-    const tenantId = req.body?.tenantId || req.user?.tenantId || (req.query.tenantId as string) || "tenant_qbo_smb";
+    const tenantId = resolveTenantId(req.body?.tenantId, req.user?.tenantId, req.query.tenantId);
+    if (!tenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
     const environment: QboEnvironment = req.body?.environment === "production" ? "production" : "sandbox";
 
     const current = await getTenantQboEnvironment(tenantId);
@@ -138,10 +141,8 @@ router.post("/api/integrations/qbo/environment", async (req: any, res) => {
 // QuickBooks Online — status
 router.get("/api/integrations/qbo/status", async (req: any, res) => {
   try {
-    const tenantId =
-      (req.query.tenantId as string) ||
-      req.user?.tenantId ||
-      "tenant_qbo_smb";
+    const tenantId = resolveTenantId(req.query.tenantId, req.user?.tenantId);
+    if (!tenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
     const integration = await prisma.integration.findFirst({
       where: {
         tenantId,
@@ -176,7 +177,8 @@ router.get("/api/integrations/qbo/status", async (req: any, res) => {
 router.post("/api/integrations/qbo/sync", async (req: any, res) => {
   try {
     const userRole = req.user?.role;
-    const requestedTenantId = req.body?.tenantId || (req.query.tenantId as string) || req.user?.tenantId || "tenant_qbo_smb";
+    const requestedTenantId = resolveTenantId(req.body?.tenantId, req.query.tenantId, req.user?.tenantId);
+    if (!requestedTenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
     if (req.user && req.user.role !== "ADMIN" && requestedTenantId !== req.user.tenantId) {
       return res.status(403).json({ success: false, error: "Forbidden: tenant isolation — can only sync own tenant" });
     }
@@ -251,11 +253,8 @@ router.post("/api/integrations/qbo/sync", async (req: any, res) => {
       e.message?.toLowerCase().includes("reauthorization") ||
       e.message?.includes("401");
     if (isReauthNeeded) {
-      const tenantId =
-        req.body?.tenantId ||
-        (req.query.tenantId as string) ||
-        req.user?.tenantId ||
-        "tenant_qbo_smb";
+      // Only reached after the try block resolved a tenant, so it is set here.
+      const tenantId = resolveTenantId(req.body?.tenantId, req.query.tenantId, req.user?.tenantId) as string;
       await prisma.integration
         .updateMany({
           where: { tenantId, sourceSystem: "QUICKBOOKS_ONLINE" },
@@ -278,7 +277,8 @@ router.post("/api/integrations/qbo/sync", async (req: any, res) => {
 
 // Connectors — QBO live connectivity test
 router.post("/api/connectors/qbo/test-live", async (req: any, res) => {
-  const tenantId = req.body?.tenantId || req.user?.tenantId || (req.query.tenantId as string) || "tenant_qbo_smb";
+  const tenantId = resolveTenantId(req.body?.tenantId, req.user?.tenantId, req.query.tenantId);
+  if (!tenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
   const start = Date.now();
   try {
     const companyInfo = await fetchQboCompanyInfo(tenantId);
@@ -307,7 +307,8 @@ router.post("/api/connectors/qbo/test-live", async (req: any, res) => {
 // Connectors — aggregated health status
 router.get("/api/connectors/status", async (req: any, res) => {
   try {
-    const tenantId = (req.query.tenantId as string) || req.user?.tenantId || "tenant_qbo_smb";
+    const tenantId = resolveTenantId(req.query.tenantId, req.user?.tenantId);
+    if (!tenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
 
     const [integration, odooIntegration, totalInvoices, lastInvoice, totalStamped, totalPending, totalRejected, qboEnvironment] = await Promise.all([
       prisma.integration.findFirst({

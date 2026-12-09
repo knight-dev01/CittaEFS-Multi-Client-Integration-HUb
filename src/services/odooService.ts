@@ -506,11 +506,12 @@ async function upsertOdooMasterData(
       data: {
         tenantId,
         clientSystemCustId: customerCode,
-        companyName: customerName || "Odoo Customer",
+        // No name on the ERP record: show its real customer code, not an invented label.
+        companyName: customerName || customerCode,
         taxId: customerTin || null,
         taxClassification: customerTin ? "B2B" : "B2C",
-        street: "Synced from Odoo ERP",
-        city: "Nairobi",
+        street: null,
+        city: null,
       },
     });
   }

@@ -8,6 +8,8 @@ import {
   getScopedTenantWhere,
   canAccessTenant,
   parsePagination,
+  resolveTenantId,
+  TENANT_REQUIRED_ERROR,
 } from "../lib/serverHelpers";
 import { invoiceIngestionSchema } from "../schemas/invoice.schema";
 import { invoiceQueue } from "../queues/invoiceQueue";
@@ -251,7 +253,8 @@ router.post("/api/integration/gen/invoices", async (req, res) => {
 
     // ERP-sourced only — Excel/manual not allowed (hub listens, not center of edits)
     if (sourceErp && !["qbo","odoo"].includes(String(sourceErp).toLowerCase())) return res.status(403).json({ success: false, error: "Invoices are ERP-sourced (qbo/odoo) — Excel/manual not allowed; hub listens via ERP sync/webhook" });
-    const targetTenantId = tenantId || (req as any).user?.tenantId || "tenant_qbo_smb";
+    const targetTenantId = resolveTenantId(tenantId, (req as any).user?.tenantId);
+    if (!targetTenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
     if ((req as any).user && (req as any).user.role !== "ADMIN" && targetTenantId !== (req as any).user.tenantId) return res.status(403).json({ success: false, error: "Forbidden: tenant isolation — cannot send to another tenant" });
     const tenant = await prisma.tenant.findUnique({
       where: { id: targetTenantId },
@@ -539,8 +542,9 @@ router.post("/api/integration/gen/invoices", async (req, res) => {
   } catch (e: any) {
     if (e.code === "P2002" && (String(e.meta?.target || "").includes("client_invoice_id") || String(e.meta?.target || "").includes("clientInvoiceId") || String(e.meta?.target || "").includes("Tenant_clientInvoiceId"))) {
       try {
-        const existing = await prisma.invoice.findFirst({ where: { tenantId: (req.body as any).tenantId || (req as any).user?.tenantId || "tenant_qbo_smb", clientInvoiceId: req.body.clientInvoiceNumber }, include: { lineItems: true } });
-        const existingQbo = !existing ? await prisma.invoice.findFirst({ where: { tenantId: (req.body as any).tenantId || (req as any).user?.tenantId || "tenant_qbo_smb", qboInvoiceId: req.body.clientInvoiceNumber }, include: { lineItems: true } }) : null;
+        const dupTenantId = resolveTenantId((req.body as any).tenantId, (req as any).user?.tenantId) as string;
+        const existing = await prisma.invoice.findFirst({ where: { tenantId: dupTenantId, clientInvoiceId: req.body.clientInvoiceNumber }, include: { lineItems: true } });
+        const existingQbo = !existing ? await prisma.invoice.findFirst({ where: { tenantId: dupTenantId, qboInvoiceId: req.body.clientInvoiceNumber }, include: { lineItems: true } }) : null;
         const found = existing || existingQbo;
         if (found) {
           if (found.status === "REJECTED") {
@@ -566,7 +570,8 @@ router.post("/api/integration/gen/invoices", async (req, res) => {
 router.post("/api/integration/gen/invoices/bulk", async (req: any, res) => {
   try {
     const { tenantId, invoices: bulkInvoices } = req.body;
-    const targetTenantId = tenantId || (req.user?.tenantId) || "tenant_qbo_smb";
+    const targetTenantId = resolveTenantId(tenantId, req.user?.tenantId);
+    if (!targetTenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
     if (req.user && req.user.role !== "ADMIN" && targetTenantId !== req.user.tenantId) return res.status(403).json({ success: false, error: "Forbidden: tenant isolation" });
     const tenant = await prisma.tenant.findUnique({ where: { id: targetTenantId } });
     if (!tenant) return res.status(404).json({ success: false, error: "Tenant not found" });

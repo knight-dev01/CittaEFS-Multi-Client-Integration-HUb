@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { prisma } from "../lib/prisma";
-import { generateSha256, safeAuditLogCreate } from "../lib/serverHelpers";
+import { generateSha256, safeAuditLogCreate, resolveTenantId, TENANT_REQUIRED_ERROR } from "../lib/serverHelpers";
 import { runPagedSync } from "../connectors";
 import {
   connectOdoo,
@@ -22,7 +22,8 @@ router.post("/api/integrations/odoo/connect", async (req: any, res) => {
       return res.status(403).json({ success: false, error: "Forbidden: Requires ADMIN or INTEGRATION_MANAGER role" });
     }
 
-    const tenantId = req.body?.tenantId || req.user?.tenantId || (req.query.tenantId as string) || "tenant_qbo_smb";
+    const tenantId = resolveTenantId(req.body?.tenantId, req.user?.tenantId, req.query.tenantId);
+    if (!tenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
     const { odooUrl, odooDatabase, odooUsername, odooApiKey } = req.body || {};
 
     if (!odooUrl || !odooDatabase || !odooUsername || !odooApiKey) {
@@ -62,7 +63,8 @@ router.post("/api/integrations/odoo/connect", async (req: any, res) => {
 // Odoo ERP — status
 router.get("/api/integrations/odoo/status", async (req: any, res) => {
   try {
-    const tenantId = (req.query.tenantId as string) || req.user?.tenantId || "tenant_qbo_smb";
+    const tenantId = resolveTenantId(req.query.tenantId, req.user?.tenantId);
+    if (!tenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
     const integration = await prisma.integration.findFirst({
       where: { tenantId, sourceSystem: "ODOO" },
     });
@@ -124,7 +126,8 @@ router.post("/api/integrations/odoo/webhook", odooWebhookSettings);
 router.post("/api/integrations/odoo/sync", async (req: any, res) => {
   try {
     const userRole = req.user?.role;
-    const requestedTenantId = req.body?.tenantId || (req.query.tenantId as string) || req.user?.tenantId || "tenant_qbo_smb";
+    const requestedTenantId = resolveTenantId(req.body?.tenantId, req.query.tenantId, req.user?.tenantId);
+    if (!requestedTenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
     if (req.user && req.user.role !== "ADMIN" && requestedTenantId !== req.user.tenantId) {
       return res.status(403).json({ success: false, error: "Forbidden: tenant isolation — can only sync own tenant" });
     }
@@ -176,7 +179,8 @@ router.post("/api/integrations/odoo/sync", async (req: any, res) => {
 
     const isReauthNeeded = e.message?.toLowerCase().includes("reauthorization");
     if (isReauthNeeded) {
-      const tenantId = req.body?.tenantId || (req.query.tenantId as string) || req.user?.tenantId || "tenant_qbo_smb";
+      // Only reached after the try block resolved a tenant, so it is set here.
+      const tenantId = resolveTenantId(req.body?.tenantId, req.query.tenantId, req.user?.tenantId) as string;
       await prisma.integration.updateMany({
         where: { tenantId, sourceSystem: "ODOO" },
         data: { status: "DISCONNECTED" },
@@ -195,7 +199,8 @@ router.post("/api/integrations/odoo/sync", async (req: any, res) => {
 
 // Connectors — Odoo live connectivity test
 router.post("/api/connectors/odoo/test-live", async (req: any, res) => {
-  const tenantId = req.body?.tenantId || req.user?.tenantId || (req.query.tenantId as string) || "tenant_qbo_smb";
+  const tenantId = resolveTenantId(req.body?.tenantId, req.user?.tenantId, req.query.tenantId);
+  if (!tenantId) return res.status(400).json({ success: false, error: TENANT_REQUIRED_ERROR });
   const start = Date.now();
   try {
     const companyInfo = await fetchOdooCompanyInfo(tenantId);

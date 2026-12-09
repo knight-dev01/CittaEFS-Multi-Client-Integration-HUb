@@ -135,3 +135,19 @@ export function getAuthConfig() {
   cachedAuth = { JWT_SECRET: jwtSecret, JWT_REFRESH_SECRET: jwtRefreshSecret, ACCESS_TOKEN_MAX_AGE_MS: 8*3600*1000, REFRESH_TOKEN_MAX_AGE_MS: 7*24*3600*1000 };
   return cachedAuth;
 }
+
+/** Message returned when a request names no tenant and the signed-in user has none. */
+export const TENANT_REQUIRED_ERROR =
+  "tenantId is required: pass tenantId, or sign in as a user assigned to a tenant.";
+
+/**
+ * First non-empty tenant id among the candidates, or null. There is no
+ * built-in default tenant: a request that names none must be refused, not
+ * quietly written into somebody else's tenant.
+ */
+export function resolveTenantId(...candidates: unknown[]): string | null {
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return null;
+}

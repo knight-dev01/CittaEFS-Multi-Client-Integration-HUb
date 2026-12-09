@@ -121,6 +121,9 @@ export function createOAuthConnectionRouter(options: OAuthConnectionRouterOption
       }
 
       const tenantId = options.resolveTenantId(req);
+      if (!tenantId) {
+        return fail(400, "tenantId is required: pass tenantId, or sign in as a user assigned to a tenant.");
+      }
       const extraState = options.buildState ? await options.buildState(req, tenantId) : {};
       const stateToken = jwt.sign(
         { ...extraState, tenantId, timestamp: Date.now() },

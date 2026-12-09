@@ -2,7 +2,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { prisma } from '../lib/prisma';
-import { generateSha256, safeAuditLogCreate, getAuthConfig } from '../lib/serverHelpers';
+import { generateSha256, safeAuditLogCreate, getAuthConfig, resolveTenantId, TENANT_REQUIRED_ERROR } from '../lib/serverHelpers';
 
 const router = Router();
 const { JWT_SECRET, JWT_REFRESH_SECRET, ACCESS_TOKEN_MAX_AGE_MS, REFRESH_TOKEN_MAX_AGE_MS } = getAuthConfig();
@@ -21,7 +21,7 @@ router.post('/api/auth/login', async (req, res) => {
     const refreshToken = jwt.sign({ userId: user.id, type: 'refresh' }, JWT_REFRESH_SECRET, { expiresIn: '7d' });
     res.cookie('token', token, { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', maxAge: ACCESS_TOKEN_MAX_AGE_MS });
     res.cookie('refreshToken', refreshToken, { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', maxAge: REFRESH_TOKEN_MAX_AGE_MS });
-    try { await safeAuditLogCreate(prisma, { tenantId: user.tenantId || 'tenant_qbo_smb', action: 'USER_LOGIN', entityType: 'USER', entityRef: user.email, details: `User authenticated securely. Role: ${user.role}, Org: ${user.organization}. Signed JWT issued.`, sha256PayloadHash: generateSha256(user.email + Date.now()), performedBy: user.email }); } catch {}
+    if (user.tenantId) try { await safeAuditLogCreate(prisma, { tenantId: user.tenantId, action: 'USER_LOGIN', entityType: 'USER', entityRef: user.email, details: `User authenticated securely. Role: ${user.role}, Org: ${user.organization}. Signed JWT issued.`, sha256PayloadHash: generateSha256(user.email + Date.now()), performedBy: user.email }); } catch {}
     res.json({ success: true, token, refreshToken, user: tokenPayload });
   } catch (e:any) { res.status(500).json({ success:false, error:e.message }); }
 });
@@ -59,7 +59,8 @@ router.get('/api/auth/me', async (req,res)=>{
 router.get('/api/users', async (req:any,res)=>{
   try {
     if (req.user?.role !== 'ADMIN') return res.status(403).json({ success:false, error:'Forbidden: Admin access required'});
-    const tenantId = req.tenantId || (req.query.tenantId as string) || 'tenant_qbo_smb';
+    const tenantId = resolveTenantId(req.tenantId, req.query.tenantId);
+    if (!tenantId) return res.status(400).json({ success:false, error: TENANT_REQUIRED_ERROR });
     const users = await prisma.user.findMany({ where:{ tenantId }, select:{ id:true, email:true, name:true, role:true, organization:true, tenantId:true, createdAt:true }});
     res.json(users);
   } catch(e:any){ res.status(500).json({ success:false, error:e.message});}
@@ -73,7 +74,8 @@ router.post('/api/users', async (req:any,res)=>{
     const validRoles = ['ADMIN','INTEGRATION_MANAGER','OPERATOR','AUDITOR'];
     const assignedRole = role || 'OPERATOR';
     if (!validRoles.includes(assignedRole)) return res.status(400).json({ success:false, error:`Invalid role. Must be one of: ${validRoles.join(', ')}`});
-    const assignedTenantId = tenantId || req.tenantId || 'tenant_qbo_smb';
+    const assignedTenantId = resolveTenantId(tenantId, req.tenantId);
+    if (!assignedTenantId) return res.status(400).json({ success:false, error: TENANT_REQUIRED_ERROR });
     const normalizedEmail = email.toLowerCase().trim();
     const existingUser = await prisma.user.findUnique({ where:{ email: normalizedEmail }});
     if (existingUser) return res.status(400).json({ success:false, error:'Email is already in use by another user'});
