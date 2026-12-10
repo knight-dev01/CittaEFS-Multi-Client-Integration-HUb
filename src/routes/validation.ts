@@ -317,8 +317,12 @@ router.get("/api/metrics", async (req: any, res) => {
     const totalInvoices = await prisma.invoice.count({ where: Object.keys(invWhere).length ? invWhere : undefined });
     // successRate includes SIGNED (NRS signed) as well as APPROVED — both are verified states
     const approvedInvoices = await prisma.invoice.count({ where: { ...invWhere, status: { in: ["APPROVED", "SIGNED"] } } });
-    // One workspace in scope when a tenant is selected; otherwise every workspace the caller can see.
-    const tenantsCount = scoped.tenantId ? 1 : await prisma.tenant.count({ where: req.user && req.user.role !== "ADMIN" ? { id: req.user.tenantId } : undefined });
+    // Count real tenant rows: the selected tenant (0 if it doesn't exist), else every workspace the caller can see.
+    const tenantsCount = await prisma.tenant.count({
+      where: scoped.tenantId
+        ? { id: scoped.tenantId }
+        : req.user && req.user.role !== "ADMIN" ? { id: req.user.tenantId } : undefined,
+    });
     const openErrors = await prisma.validationError.count({ where: { ...(scoped.tenantId ? { tenantId: scoped.tenantId } : {}), status: "OPEN" } });
 
     const successRate = totalInvoices > 0 ? Number(((approvedInvoices / totalInvoices) * 100).toFixed(2)) : 0;
